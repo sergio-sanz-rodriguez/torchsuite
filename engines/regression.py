@@ -1182,6 +1182,7 @@ class RegressionEngine(Common):
     
         """
         Trains a PyTorch model for a single epoch with gradient accumulation.
+        During distillation, the teacher supplies fixed targets for the student.
 
         Args:
             epoch: Epoch number.
@@ -1337,7 +1338,9 @@ class RegressionEngine(Common):
 
                         # Forward pass
                         y_pred = self.get_predictions(self.model(X))
-                        y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
+                        # Evaluation mode does not disable gradient tracking.
+                        with torch.no_grad():
+                            y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
 
                         # Check if the output has NaN or Inf values
                         if torch.isnan(y_pred).any() or torch.isinf(y_pred).any():
@@ -1374,7 +1377,8 @@ class RegressionEngine(Common):
 
                     # Forward pass
                     y_pred = self.get_predictions(self.model(X))
-                    y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
+                    with torch.no_grad():
+                        y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
                     
                     # Calculate loss, normalize by accumulation steps
                     loss = self.loss_fn(y_pred, y_pred_tch, y) / self.accumulation_steps

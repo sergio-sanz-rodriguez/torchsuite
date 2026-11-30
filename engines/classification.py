@@ -1270,6 +1270,7 @@ class ClassificationEngine(Common):
     
         """
         Trains a PyTorch model for a single epoch with gradient accumulation.
+        Epoch accuracy weights each evaluated example equally.
 
         Args:
             epoch: Epoch number.
@@ -1294,6 +1295,7 @@ class ClassificationEngine(Common):
         # Setup train loss and train accuracy values
         len_dataloader = len(dataloader)
         train_loss, train_acc, train_f1 = 0, 0, 0
+        train_examples = 0
         all_preds = []
         all_labels = []
 
@@ -1337,7 +1339,8 @@ class ClassificationEngine(Common):
                 train_loss += loss.item()
                 y_pred = y_pred.float() # Convert to float for stability
                 y_pred_class = y_pred.argmax(dim=1)
-                train_acc += self.calculate_accuracy(y, y_pred_class)
+                train_acc += self.calculate_accuracy(y, y_pred_class) * len(y)
+                train_examples += len(y)
 
                 # Collect outputs for fpr-at-recall calculation
                 all_preds.append(torch.softmax(y_pred, dim=1).detach().cpu())
@@ -1401,7 +1404,8 @@ class ClassificationEngine(Common):
                 else:
                     y_pred = (y_pred.float() + y_pred_dist.float()) / 2.0
                 y_pred_class = y_pred.argmax(dim=1)
-                train_acc += self.calculate_accuracy(y, y_pred_class)
+                train_acc += self.calculate_accuracy(y, y_pred_class) * len(y)
+                train_examples += len(y)
 
                 # Collect outputs for fpr-at-recall calculation
                 all_preds.append(torch.softmax(y_pred, dim=1).detach().cpu())
@@ -1409,9 +1413,9 @@ class ClassificationEngine(Common):
 
         valid_batches = accumulator.finish()
 
-        # Adjust metrics to get average loss and accuracy per batch
+        # Keep the loss per batch, but do not let a short batch count as a full one for accuracy.
         train_loss = train_loss / valid_batches
-        train_acc = train_acc / valid_batches
+        train_acc = train_acc / train_examples
 
         # Final calculation of metrics
         all_labels = torch.cat(all_labels)
@@ -1465,6 +1469,7 @@ class ClassificationEngine(Common):
         
         """
         Tests a PyTorch model for a single epoch.
+        Validation accuracy excludes batches that were skipped.
 
         Args:
             epoch: Epoch number.
@@ -1489,6 +1494,7 @@ class ClassificationEngine(Common):
             # Setup test loss and test accuracy values
             len_dataloader = len(dataloader)
             test_loss, test_acc, test_f1 = 0, 0, 0
+            test_examples = 0
             all_preds = []
             all_labels = []
 
@@ -1562,7 +1568,8 @@ class ClassificationEngine(Common):
                         # Calculate and accumulate accuracy
                         y_pred = y_pred.float() # Convert to float for stability
                         y_pred_class = y_pred.argmax(dim=1)
-                        test_acc += self.calculate_accuracy(y, y_pred_class)
+                        test_acc += self.calculate_accuracy(y, y_pred_class) * len(y)
+                        test_examples += len(y)
 
                         # Collect outputs for fpr-at-recall calculation
                         all_preds.append(torch.softmax(y_pred, dim=1).detach().cpu())
@@ -1641,15 +1648,19 @@ class ClassificationEngine(Common):
                         else:
                             y_pred = (y_pred.float() + y_pred_dist.float()) / 2.0
                         y_pred_class = y_pred.argmax(dim=1)
-                        test_acc += self.calculate_accuracy(y, y_pred_class)
+                        test_acc += self.calculate_accuracy(y, y_pred_class) * len(y)
+                        test_examples += len(y)
 
                         # Collect outputs for fpr-at-recall calculation
                         all_preds.append(torch.softmax(y_pred, dim=1).detach().cpu())
                         all_labels.append(y.detach().cpu())
 
-            # Adjust metrics to get average loss and accuracy per batch 
+            if not test_examples:
+                raise RuntimeError("No usable classification validation examples.")
+
+            # Accuracy counts only the examples for which we recorded predictions.
             test_loss = test_loss / len_dataloader
-            test_acc = test_acc / len_dataloader
+            test_acc = test_acc / test_examples
 
             # Final FPR calculation
             all_labels = torch.cat(all_labels)

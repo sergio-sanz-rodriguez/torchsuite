@@ -3,6 +3,8 @@ Contains functionality for creating PyTorch DataLoaders for object dectection.
 """
 
 import os
+from pathlib import Path
+
 import torch
 #import pandas as pd
 #import numpy as np
@@ -148,7 +150,11 @@ class ProcessDatasetYOLO(torch.utils.data.Dataset):
     Custom PyTorch Dataset class for loading images and their corresponding 
     YOLO-formatted label files, converting the labels to XYXY format, and returning 
     the data in a format compatible with torchvision detection models.
-    
+
+    Each image needs a .txt label file with the same filename stem. Missing,
+    unmatched, or duplicate stems are reported before training. YOLO class IDs
+    start at 0, so return IDs start at 1 to reserve 0 for background.
+
     Args:
         root (str): Root directory containing the image and label folders.
         image_path (str): Subdirectory within root where images are stored.
@@ -164,9 +170,29 @@ class ProcessDatasetYOLO(torch.utils.data.Dataset):
         self.transforms = transforms
         self.num_classes = num_classes
 
-        # Load all image and label files, ensuring alignment
-        self.imgs = sorted(os.listdir(os.path.join(root, image_path)))
-        self.labels = sorted(os.listdir(os.path.join(root, label_path)))
+        # Match image stems to YOLO .txt labels before reading any samples.
+        def files_by_stem(directory, extensions, kind):
+            files = {}
+            for path in sorted(Path(directory).iterdir()):
+                if not path.is_file() or path.suffix.lower() not in extensions:
+                    continue
+                if path.stem in files:
+                    raise ValueError(f"duplicate {kind} stem {path.stem!r} in {directory}")
+                files[path.stem] = path.name
+            return files
+
+        images = files_by_stem(Path(root) / image_path, Image.registered_extensions(), "image")
+        labels = files_by_stem(Path(root) / label_path, {".txt"}, "label")
+        missing = sorted(images.keys() - labels.keys())
+        extra = sorted(labels.keys() - images.keys())
+        if missing or extra:
+            raise ValueError(
+                f"YOLO image/label mismatch: missing labels ({len(missing)}): {missing[:5]}; "
+                f"labels without images ({len(extra)}): {extra[:5]}"
+            )
+        stems = sorted(images)
+        self.imgs = [images[stem] for stem in stems]
+        self.labels = [labels[stem] for stem in stems]
 
     def yolo_to_xyxy(self, label_path, img_width, img_height):
 
@@ -223,10 +249,8 @@ class ProcessDatasetYOLO(torch.utils.data.Dataset):
         # Ensure bounding boxes exist
         if num_objs > 0:
 
-            # Generalized label shift if background class needs to be reserved
-            labels = bboxes_xyxy[:, 0].to(dtype=torch.int64)
-            if labels.min().item() == 0:
-                labels += 1
+            # YOLO IDs are zero-based; detection models reserve label 0 for background.
+            labels = bboxes_xyxy[:, 0].to(dtype=torch.int64) + 1
 
             # Get boxes and labesl and filter out the bad ones
             bboxes_xyxy = bboxes_xyxy[:, 1:]

@@ -53,11 +53,14 @@ class WarmupCosineAnnealingLR(torch.optim.lr_scheduler._LRScheduler):
         
         optimizer: The optimizer to which the learning rate scheduler is attached.
         warmup_epochs: The number of epochs for linear warmup.
-        T_max: The total number of epochs for cosine annealing after warmup.
+        T_max: The epoch at which the cosine phase ends, including warmup epochs.
+            Must be greater than warmup_epochs.
         cycles: The number of cosine cycles to complete after warmup.
         eta_min: The minimum learning rate at the end of the annealing.
         last_epoch: The index of the last epoch (default=-1).
         """
+        if not 0 <= warmup_epochs < T_max:
+            raise ValueError("warmup_epochs must satisfy 0 <= warmup_epochs < T_max")
         self.warmup_epochs = warmup_epochs
         self.T_max = T_max
         self.cycles = cycles
@@ -68,14 +71,15 @@ class WarmupCosineAnnealingLR(torch.optim.lr_scheduler._LRScheduler):
         # Current epoch
         epoch = self.last_epoch
 
-        # Warmup phase
+        # Interpolate from eta_min to base_lr, rather than adding the floor on top.
         if epoch < self.warmup_epochs:
-            lr = [self.eta_min + base_lr * (epoch / self.warmup_epochs) for base_lr in self.base_lrs]
+            factor = epoch / self.warmup_epochs
+            lr = [self.eta_min + (base_lr - self.eta_min) * factor for base_lr in self.base_lrs]
         else:
             # Cosine annealing phase after warmup
             progress = (epoch - self.warmup_epochs) / (self.T_max - self.warmup_epochs)
-            cosine_factor = 0.5 * (1 + torch.cos(torch.tensor(torch.pi * self.cycles * 2 * progress)))
-            lr = [base_lr * (cosine_factor) + self.eta_min for base_lr in self.base_lrs]
+            factor = 0.5 * (1 + math.cos(math.pi * self.cycles * 2 * progress))
+            lr = [self.eta_min + (base_lr - self.eta_min) * factor for base_lr in self.base_lrs]
 
         return lr
 
@@ -145,4 +149,4 @@ class FixedLRSchedulerWrapper:
         if self.last_epoch < self.fixed_epoch:
             return self.scheduler.get_last_lr()  # Delegate to the original scheduler
         else:
-            return [self.fixed_lr]  # Return the fixed learning rate
+            return [group["lr"] for group in self.scheduler.optimizer.param_groups]

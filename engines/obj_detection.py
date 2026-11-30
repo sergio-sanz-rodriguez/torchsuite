@@ -1098,133 +1098,95 @@ class ObjectDetectionEngine(Common):
         # Initialize the GradScaler for Automatic Mixed Precision (AMP)
         scaler = GradScaler() if self.amp else None
 
-        # Setup train loss and train accuracy values
+        # Count only batches whose finite loss was used for backpropagation.
         len_dataloader = len(dataloader)
-        train_loss = 0
+        train_loss = 0.0
         train_loss_dict = {}
+        valid_batches = 0
+        pending_batches = 0
+        optimizer_parameters = [
+            param for group in self.optimizer.param_groups for param in group["params"]
+        ]
 
-        # Loop through data loader data batches
-        self.optimizer.zero_grad()  # Clear gradients before starting        
+        def step_accumulated_gradients(num_batches):
+            """Update once using the mean gradient of the usable batches."""
+            if num_batches < self.accumulation_steps:
+                # Losses were divided by the full window size. Correct the final
+                # short window before GradScaler checks for non-finite gradients.
+                correction = self.accumulation_steps / num_batches
+                for param in optimizer_parameters:
+                    if param.grad is not None:
+                        param.grad.mul_(correction)
+
+            if scaler is not None and (self.enable_clipping or self.debug_mode):
+                scaler.unscale_(self.optimizer)
+
+            if self.debug_mode:
+                for name, param in self.model.named_parameters():
+                    if param.grad is not None and not torch.isfinite(param.grad).all():
+                        self.warning(f"Non-finite gradient detected in {name}")
+                        break
+
+            if self.enable_clipping:
+                # Clip the accumulated, unscaled gradient, not each mini-batch.
+                torch.nn.utils.clip_grad_norm_(optimizer_parameters, 1.0)
+
+            if scaler is not None:
+                scaler.step(self.optimizer)
+                scaler.update()
+            else:
+                self.optimizer.step()
+            self.optimizer.zero_grad()
+
+        self.optimizer.zero_grad()
         for batch, data in self._progress_bar(
             dataloader=dataloader,
             total=len_dataloader,
             epoch=epoch,
             stage='train'
             ):
-            
-            # Skip empty batches            
-            if data[0] == None or data[1] == None:
+            if data[0] is None or data[1] is None:
                 continue
             images, targets = self._prepare_data(data)
 
-            # Optimize training with amp if available
-            if self.amp:
-                with autocast(device_type='cuda', dtype=torch.float16):
-                    
-                    # Forward pass
-                    try:
-                        loss_dict = self.model(images, targets)
-                    except Exception as e:
-                        self.warning(f"Skipping batch: {e}")
-                        continue
-                    
-                    # Calculate the overall loss
-                    loss = sum(item for item in loss_dict.values())
-                    
-                    # Check if the output has NaN or Inf values
-                    if torch.isnan(loss).any() or torch.isinf(loss).any():
-                        if self.enable_clipping:
-                            self.warning(f"Loss is NaN or Inf at batch {batch}. Replacing Nans/Infs...")                            
-                            loss = torch.nan_to_num(
-                                loss,
-                                nan=torch.mean(loss).item(), 
-                                posinf=torch.max(loss).item(), 
-                                neginf=torch.min(loss).item()
-                                )
-                        else:
-                            self.warning(f"Loss is NaN or Inf at batch {batch}. Skipping batch...")
-                            continue
-                    
-                    # Calculate loss, normalize by accumulation steps
-                    loss /= self.accumulation_steps
-                
-                # Backward pass with scaled gradients
-                if self.debug_mode:
-                    # Use anomaly detection
-                    with torch.autograd.detect_anomaly():
-                        scaler.scale(loss).backward()
-                else:
-                    scaler.scale(loss).backward()
-
-            else:
-
-                # Forward pass
+            with autocast(device_type='cuda', dtype=torch.float16) if self.amp else nullcontext():
                 try:
                     loss_dict = self.model(images, targets)
-                except Exception as e:                    
+                except Exception as e:
                     self.warning(f"Skipping batch: {e}")
                     continue
-                
-                # Calculate the overall loss
-                loss = sum(item for item in loss_dict.values())
-                
-                # Calculate loss, normalize by accumulation steps
-                loss /= self.accumulation_steps
+                loss = sum(loss_dict.values())
 
-                # Backward pass
-                loss.backward()
+            # A non-finite loss must not backpropagate into previously usable gradients.
+            if not torch.isfinite(loss).all():
+                self.warning(f"Loss is NaN or Inf at batch {batch}. Skipping batch...")
+                continue
 
-            # Gradient cliping
-            if self.enable_clipping:
-                # Apply clipping if needed
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            scaled_loss = loss / self.accumulation_steps
+            if scaler is not None:
+                scaled_loss = scaler.scale(scaled_loss)
+            with torch.autograd.detect_anomaly() if self.debug_mode else nullcontext():
+                scaled_loss.backward()
 
-            # Perform optimizer step and clear gradients every accumulation_steps
-            if (batch + 1) % self.accumulation_steps == 0 or (batch + 1) == len_dataloader:
-
-                if self.amp:
-
-                    # Gradient cliping
-                    if self.enable_clipping:
-                        # Unscale the gradients before performing any operations on them
-                        scaler.unscale_(self.optimizer)
-                        # Apply clipping if needed
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                    
-                    # Check gradients for NaN or Inf values
-                    if self.debug_mode:
-                        for name, param in self.model.named_parameters():
-                            if param.grad is not None:
-                                if torch.any(torch.isnan(param.grad)) or torch.any(torch.isinf(param.grad)):
-                                    self.warning(f"NaN or Inf gradient detected in {name} at batch {batch}")
-                                    break
-
-                    # scaler.step() first unscales the gradients of the optimizer's assigned parameters.
-                    # If these gradients do not contain ``inf``s or ``NaN``s, optimizer.step() is then called,
-                    # otherwise, optimizer.step() is skipped.
-                    scaler.step(self.optimizer)
-                    scaler.update()
-
-                else:
-                    # Optimizer step
-                    self.optimizer.step()
-
-                # Optimizer zero grad
-                self.optimizer.zero_grad()
-
-            # Accumulate metrics for each loss in loss_dict
+            pending_batches += 1
+            valid_batches += 1
+            train_loss += loss.item()
             for loss_name, loss_value in loss_dict.items():
-                if loss_name in train_loss_dict:
-                    train_loss_dict[loss_name] += loss_value.item() * self.accumulation_steps  # Scale back to original loss
-                else:
-                    train_loss_dict[loss_name] = loss_value.item() * self.accumulation_steps
-            train_loss += loss.item() * self.accumulation_steps  # Scale back to original loss
-    
-        # Adjust metrics to get average losses per batch
-        for loss_name in train_loss_dict:
-            train_loss_dict[loss_name] /= len_dataloader                
-        train_loss /= len_dataloader
-        train_loss_dict.update({"total_loss": train_loss})
+                train_loss_dict[loss_name] = train_loss_dict.get(loss_name, 0.0) + loss_value.item()
+
+            if pending_batches == self.accumulation_steps:
+                step_accumulated_gradients(pending_batches)
+                pending_batches = 0
+
+        # Flush the tail even if the last item in the loader was skipped.
+        if pending_batches:
+            step_accumulated_gradients(pending_batches)
+        if not valid_batches:
+            raise RuntimeError("No usable training batches in this epoch.")
+
+        # Both the total and its components use the same denominator.
+        train_loss_dict = {name: value / valid_batches for name, value in train_loss_dict.items()}
+        train_loss_dict["total_loss"] = train_loss / valid_batches
 
         # Clear local variables
         self.clear_cuda_memory(['images', 'targets','loss'], locals())

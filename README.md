@@ -51,75 +51,38 @@ Future versions will include support for other data types, such as video and tex
 
 ## Installation
 
-To install and set up this project, follow these steps:
-1. Clone the repository: 
+Clone TorchSuite and create a Python 3.11 virtual environment:
+
 ```bash
- git clone https://github.com/sergio-sanz-rodriguez/TorchSuite
-```
-
-2. Navigate into the project directory:
-```bash
-cd TorchSuite
-```
-
-3. Create a virtual environment with GPU suppport:
-```bash
-conda create --name torchsuite_gpu python=3.11.10
-conda activate torchsuite_gpu
-
-(or using venv)
-
+git clone https://github.com/sergio-sanz-rodriguez/torchsuite.git
+cd torchsuite
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
 ```
 
-4. Install additional dependencies:
+Install one matching PyTorch stack before installing the other dependencies.
+Choose one option:
+
 ```bash
-pip install -r requirements.txt
+# CPU
+python -m pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+
+# NVIDIA GPU with a driver compatible with CUDA 12.4
+python -m pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
 ```
 
-5. Install PyTorch with GPU support (modify CUDA version as needed):
-```bash
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
-```
+Then run:
 
-6. Verify installation
 ```bash
-import torch
-print("Torch version:", torch.__version__)
-print("CUDA available:", torch.cuda.is_available())
-print("GPU:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "None")
+python -m pip install -r requirements.txt
+python -m pip check
+python -c "import torch; print(torch.__version__, 'CUDA available:', torch.cuda.is_available())"
 ```
 
 ## Dependencies
 
-The required libraries are listed in `requirements.txt` (`pipreqs /path/to/your/project --force --ignore <comma_separated_folders_or_files>`):
-
-```bash
-gdown==5.2.0
-gradio==5.49.1
-ipython==8.12.3
-matplotlib==3.10.7
-numpy==2.3.4
-opencv_python==4.12.0.88
-opencv_python_headless==4.9.0.80
-pandas==2.3.3
-Pillow==12.0.0
-Requests==2.32.5
-scikit_learn==1.7.2
-scipy==1.16.2
-seaborn==0.13.2
-timm==1.0.20
-torch==2.5.1+cu121
-torch==2.5.1
-torchaudio==2.5.1+cu121
-torchaudio==2.5.1
-torchvision==0.20.1+cu121
-torchvision==0.20.1
-tqdm==4.66.6
-transformers==4.48.3
-ultralytics==8.3.174
-```
+See [`requirements.txt`](requirements.txt) for the pinned package versions. The PyTorch
+packages are listed once; the command above selects their CPU or CUDA builds.
 
 ## Code Examples  
 The following notebooks demonstrate how to implement and train deep learning models using the modules described above:

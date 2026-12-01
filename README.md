@@ -84,6 +84,23 @@ python -c "import torch; print(torch.__version__, 'CUDA available:', torch.cuda.
 See [`requirements.txt`](requirements.txt) for the pinned package versions. The PyTorch
 packages are listed once; the command above selects their CPU or CUDA builds.
 
+## Running the CPU tests
+
+The checks in [`tests/`](tests/) catch regressions in specific behaviors, such as
+YOLO label alignment, learning-rate schedules, and keeping model state unchanged
+during detection validation.
+
+With the dependencies installed, run from the repository root in WSL or Linux:
+
+```bash
+CUDA_VISIBLE_DEVICES="" python -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+To run one test file, replace `test_*.py` with its filename, for example
+`test_detection_validation.py`. Check that the summary reports at least one test
+and ends with `OK`. These checks use small CPU examples; they do not run the
+notebooks or validate GPU training.
+
 ## Code Examples  
 The following notebooks demonstrate how to implement and train deep learning models using the modules described above:
 

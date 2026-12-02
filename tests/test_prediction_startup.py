@@ -53,6 +53,19 @@ class RecordingModel(nn.Module):
         return SimpleNamespace(logits=result) if self.classification else result
 
 
+class WaveformConvModel(nn.Module):
+    """Use the real Conv1d rank error produced by a Wav2Vec2-style frontend."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv1d(1, 2, kernel_size=3)
+        self.calls = []
+
+    def forward(self, x):
+        self.calls.append(tuple(x.shape))
+        return self.conv(x[:, None, :]).mean(dim=-1)
+
+
 class PredictionStartupTests(unittest.TestCase):
     def test_classification_outputs_and_reads_match_only_real_batches(self):
         logits = torch.tensor([[2.0, -2.0], [1.0, -1.0], [-1.0, 1.0]])
@@ -104,6 +117,24 @@ class PredictionStartupTests(unittest.TestCase):
         engine.squeeze_dim = True
         torch.testing.assert_close(engine.predict(loader), 2 * inputs.squeeze(1))
         self.assertEqual(model.calls, [((2, 2), True, False)])
+
+    def test_waveform_channel_fallback_handles_real_conv1d_error(self):
+        inputs = torch.arange(48.0).reshape(3, 1, 16) / 48
+        loader = DataLoader(TensorDataset(inputs), batch_size=2)
+        for engine_type in (ClassificationEngine, RegressionEngine):
+            with self.subTest(engine=engine_type.__name__):
+                model = WaveformConvModel()
+                with torch.no_grad():
+                    expected = model(inputs.squeeze(1))
+                model.calls.clear()
+                engine = engine_type(model=model, device="cpu", log_verbose=False)
+                if engine_type is ClassificationEngine:
+                    result = engine.predict(loader, output_type="logits")
+                else:
+                    result = engine.predict(loader)
+                torch.testing.assert_close(result, expected)
+                self.assertEqual(model.calls, [(2, 1, 16), (2, 16), (1, 16)])
+                self.assertFalse(engine.squeeze_dim)
 
     def test_unrelated_model_failure_is_not_retried(self):
         loader = DataLoader(TensorDataset(torch.zeros(2, 1, 4)), batch_size=2)

@@ -495,9 +495,10 @@ class Common(Logger):
                         output = first_forward(X)
                     except (RuntimeError, ValueError) as exc:
                         message = str(exc).lower()
-                        if not can_squeeze or not any(
+                        shape_error = any(
                             marker in message for marker in ("shape", "dimension", "input size", "input rank")
-                        ):
+                        ) or ("input to conv1d" in message and "got input of size:" in message)
+                        if not can_squeeze or not shape_error:
                             raise
                         self.warning("Retrying prediction without the singleton waveform channel.")
                         output = first_forward(X.squeeze(1))

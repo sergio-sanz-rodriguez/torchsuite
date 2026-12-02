@@ -279,7 +279,8 @@ def load_model(model: torch.nn.Module,
     # Load the model
     print(f"[INFO] Loading model from: {model_path}")
     
-    model.load_state_dict(torch.load(model_path, weights_only=True))
+    # Read weights on CPU; load_state_dict copies them into the model's existing device.
+    model.load_state_dict(torch.load(model_path, map_location="cpu", weights_only=True))
     
     return model
 

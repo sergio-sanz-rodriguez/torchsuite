@@ -12,6 +12,10 @@ VALID_PAT = "['2', '6', '7', '9', '11', '15', '16', '140', '145', '146', '147', 
 # Define regular expressions to extract case, date, slice number, and image shape from file paths
 GET_CASE_AND_DATE = re.compile(r"case[0-9]{1,3}_day[0-9]{1,3}")
 GET_SLICE_NUM = re.compile(r"slice_[0-9]{1,4}")
+SCAN_SLICE_NAME = re.compile(
+    r"(?:(?P<case_day>case[0-9]{1,3}_day[0-9]{1,3})_)?"
+    r"(?P<slice_id>slice_(?P<number>[0-9]{1,4}))(?=[_.])"
+)
 IMG_SHAPE = re.compile(r"_[0-9]{1,3}_[0-9]{1,3}_")
  
 # Define classes for image segmentation
@@ -56,36 +60,57 @@ def get_folder_files(folder_path, only_IDS):
     # It returns the lists all_relevant_imgs_in_case (containing paths to relevant image files) and img_ids (containing corresponding image IDs).
     return all_relevant_imgs_in_case, img_ids
  
-# Function to get all relevant image files in a given directory
 def get_folder_files_2p5d(folder_path, only_IDS, stride=1):
-    all_relevant_imgs_in_case = []
-    img_ids = []
+    """Return anchor and forward-neighbor paths in numeric slice order.
 
-    # images\train\case11\case11_day0\scans ['slice_0001_360_310_1.50_1.50.png', 'slice_0002_360_310_1.50_1.50.png',  
-    #'slice_0003_360_310_1.50_1.50.png', 'slice_0004_360_310_1.50_1.50.png',...]
-    for dir, _, files in os.walk(folder_path):
-        if not len(files):
-            continue
-        # goes over the list of image names and creates 2.5d image
-        L = len(files)
-        for idx, _ in enumerate(files):            
-            src_file_path = os.path.join(dir, files[idx])
-            src_file_path_p1 = os.path.join(dir, files[min(idx + 1*stride, L-1)])
-            src_file_path_p2 = os.path.join(dir, files[min(idx + 2*stride, L-1)])
-            src_file_paths = [src_file_path, src_file_path_p1, src_file_path_p2]
-            
-            # creates the file_name of the preprocessed images
-            case_day = GET_CASE_AND_DATE.search(src_file_path).group()
-            slice_id = GET_SLICE_NUM.search(src_file_path).group()
-            image_id = case_day + "_" + slice_id
+    Each directory and case/day is one scan. Stride counts positions among
+    its PNG slices, including unlabeled ones. The last slice is repeated at
+    the end; only the first slice supplies the annotation ID.
+    """
+    if stride < 0:
+        raise ValueError("2.5D stride must be non-negative")
+    selected_ids = set(only_IDS)
+    image_paths = []
+    image_ids = []
 
-            # checks if the image_id is present in the only_IDS list
-            if image_id in only_IDS:
-                all_relevant_imgs_in_case.append(src_file_paths)
-                img_ids.append(image_id)
-                
-    # It returns the lists all_relevant_imgs_in_case (containing paths to relevant image files) and img_ids (containing corresponding image IDs).
-    return all_relevant_imgs_in_case, img_ids
+    for directory, subdirs, files in os.walk(folder_path):
+        subdirs.sort()
+        directory_case_day = next(
+            (part for part in reversed(os.path.normpath(directory).split(os.sep))
+             if GET_CASE_AND_DATE.fullmatch(part)),
+            None,
+        )
+        scans = {}
+        for name in files:
+            match = SCAN_SLICE_NAME.match(name) if name.lower().endswith(".png") else None
+            if match is None:
+                continue
+            case_day = match["case_day"] or directory_case_day
+            if case_day is None:
+                continue
+            image_id = f"{case_day}_{match['slice_id']}"
+            scans.setdefault(case_day, []).append(
+                (int(match["number"]), image_id, os.path.join(directory, name))
+            )
+
+        for case_day, slices in sorted(scans.items()):
+            if not any(image_id in selected_ids for _, image_id, _ in slices):
+                continue
+            slices.sort(key=lambda entry: entry[0])
+            for left, right in zip(slices, slices[1:]):
+                if left[0] == right[0]:
+                    raise ValueError(f"{directory} ({case_day}): duplicate slice number {left[0]}")
+
+            last = len(slices) - 1
+            for index, (_, image_id, _) in enumerate(slices):
+                if image_id in selected_ids:
+                    image_paths.append([
+                        slices[min(index + offset * stride, last)][2] for offset in range(3)
+                    ])
+                    image_ids.append(image_id)
+
+    return image_paths, image_ids
+
 
 # Function to decode Run-Length Encoding (RLE) into an image mask
 # ref: https://www.kaggle.com/paulorzp/run-length-encode-and-decode
@@ -123,26 +148,28 @@ def load_img(img_path):
   
     return img
 
-# Function to load three adjacent images and store them in an RGB image format
-# img_paths is a list of image paths: [path/img_i-1.png, path/img_i.png, path/img_i+1.png]
 def load_img_2p5d(img_paths):
-    no_images = len(img_paths)
-    img_shape = list(map(int, IMG_SHAPE.search(img_paths[0]).group()[1:-1].split("_")))[::-1]
-    img_shape.append(no_images)
-    img = np.zeros(tuple(img_shape))
-    for idx, img_path in enumerate(img_paths):
-        # reads the image file specified in img_path.
-        ch = cv2.imread(img_path, cv2.IMREAD_UNCHANGED).astype(np.float32)
-        # performs mix-max normalization on the image array.
-        ch = (ch - ch.min()) / (ch.max() - ch.min()) * 255.0
-        # conversion to unit8 (8-bits)
-        ch = ch.astype(np.uint8)
-        img[:,:,idx] = ch
-        if idx == 2:
-            break
-    
-    return img
-        
+    """Load the anchor and its two forward neighbors as three image channels."""
+    if len(img_paths) != 3:
+        raise ValueError("2.5D stacking expects exactly three slice paths")
+
+    channels = []
+    for img_path in img_paths:
+        pixels = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
+        if pixels is None or pixels.ndim != 2:
+            raise ValueError(f"cannot read grayscale 2.5D slice: {img_path}")
+        if channels and pixels.shape != channels[0].shape:
+            raise ValueError(f"2.5D slice shape differs from its anchor: {img_path}")
+        ch = pixels.astype(np.float32)
+        lo, hi = ch.min(), ch.max()
+        if hi > lo:
+            ch = (ch - lo) / (hi - lo) * 255.0
+        else:
+            ch.fill(0)
+        channels.append(ch.astype(np.uint8))
+    return np.stack(channels, axis=-1)
+
+
 # Function to convert RGB image to one-hot encoded grayscale image based on color map.
 def rgb_to_onehot_to_gray(rgb_arr, color_map=id2color):
     num_classes = len(color_map)
@@ -233,8 +260,8 @@ def create_and_write_img_msk_2p5d(file_paths, file_ids, save_img_dir, save_msk_d
         # retrieves the rows from the DataFrame MAIN_DF where the "id" column matches the current file_id.
         IMG_DF = main_df[main_df["id"] == file_id]
 
-        # extracts the height and width of the image from its file path using a regular expression and stores them in img_shape_H_W
-        img_shape_H_W = list(map(int, IMG_SHAPE.search(file_path[0]).group()[1:-1].split("_")))[::-1]
+        # The mask covers the anchor's decoded pixel grid, regardless of filename padding.
+        img_shape_H_W = list(image.shape[:2])
         # initializes an array mask_image filled with zeros, with a shape determined by the image dimensions (img_shape_H_W) and the number of classes (len(CLASSES)).
         mask_image_color = np.zeros(img_shape_H_W + [len(CLASSES)], dtype=np.uint8)
 
@@ -254,7 +281,7 @@ def create_and_write_img_msk_2p5d(file_paths, file_ids, save_img_dir, save_msk_d
         mask_image_gray = rgb_to_onehot_to_gray(mask_image_color, color_map=id2color)
 
         # extracts the case and date information from the file path and the file name.
-        FILE_CASE_AND_DATE = GET_CASE_AND_DATE.search(file_path[0]).group()
+        FILE_CASE_AND_DATE = file_id.rsplit("_slice_", 1)[0]
         # splits the file_path into two parts: the directory path and the file name. It returns these two parts as a tuple (directory_path, file_name)
         FILE_NAME = os.path.split(file_path[0])[-1]
 
@@ -345,7 +372,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     # Define input parameters
     parser.add_argument("-dimension", choices=['2d', '2.5d'], default='2d', help="Choose either '2d' or '2.5d'")
-    parser.add_argument("-stride", type=int, default=1, help="Specify the stride as an integer (default 1) for 2.5d")
+    parser.add_argument("-stride", type=int, default=1,
+                        help="Forward stride in sorted slices (non-negative, default 1) for 2.5d")
     parser.add_argument("-csv", type=str, default='data/train.csv', help="Path and file name of the csv file with rle data (default 'data/train.csv'")
     parser.add_argument("-input_dir", type=str, default='images', help="Specify the directory where the input images reside (default 'images')")
     parser.add_argument("-output_dir", type=str, default='output', help="Specify the directory where the images will be stored (default 'output')")

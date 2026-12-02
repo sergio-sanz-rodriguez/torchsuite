@@ -15,6 +15,8 @@ from typing import List, Optional, Union
 from PIL import Image
 from pathlib import Path
 
+from dataloaders._class_labels import _holdout_label_remap
+
 NUM_WORKERS = os.cpu_count()
 
 class DualTransformDataset(datasets.ImageFolder):
@@ -40,6 +42,25 @@ class DualTransformDataset(datasets.ImageFolder):
         return img, label
 
   
+def _classification_image_folders(train_dir, test_dir, train_transform=None, test_transform=None):
+    """Build paired ImageFolders sharing the training class vocabulary."""
+    train_data = datasets.ImageFolder(train_dir, transform=train_transform)
+    # A holdout may omit classes, including via empty known class folders.
+    test_data = datasets.ImageFolder(test_dir, transform=test_transform, allow_empty=True)
+    label_remap = _holdout_label_remap(train_data.class_to_idx, test_data.class_to_idx, test_dir)
+    if not test_data.samples:
+        raise FileNotFoundError(f"No valid images found in the test directory: {test_dir!s}")
+
+    # Remap before wrapping in Subset or reading targets for resampling.
+    # A target_transform alone would leave the sampler's metadata incorrect.
+    test_data.samples = [(path, label_remap[label]) for path, label in test_data.samples]
+    test_data.imgs = test_data.samples
+    test_data.targets = [label for _, label in test_data.samples]
+    test_data.classes = train_data.classes.copy()
+    test_data.class_to_idx = train_data.class_to_idx.copy()
+    return train_data, test_data
+
+
 def create_classification_dataloaders(
         train_dir: str, 
         test_dir: str, 
@@ -53,7 +74,8 @@ def create_classification_dataloaders(
     """Creates training and testing DataLoaders for classification.
 
     Takes in a training directory and testing directory path and turns
-    them into PyTorch Datasets and then into PyTorch DataLoaders.
+    them into PyTorch Datasets and then into PyTorch DataLoaders. Test class
+    folders may be a subset of training folders, but cannot introduce classes.
 
     Args:
         train_dir: Path to training directory.
@@ -76,13 +98,7 @@ def create_classification_dataloaders(
                                 batch_size=32,
                                 num_workers=4)
     """
-    # Use ImageFolder to create dataset(s)
-    train_data = datasets.ImageFolder(root=train_dir, transform=train_transform)
-    # Create custom dataset
-    #train_data = DualTransformDataset(root=train_dir, transform_aug=train_transform, transform_noaug=test_transform, use_aug=True)
-    test_data = datasets.ImageFolder(root=test_dir, transform=test_transform)
-
-    # Get class names
+    train_data, test_data = _classification_image_folders(train_dir, test_dir, train_transform, test_transform)
     class_names = train_data.classes
 
     # Resample training data if num_train_samples is specified
@@ -180,6 +196,8 @@ def create_distillation_dataloaders(
     """
     Creates DataLoaders for knowledge distillation using DistillationDataset.
 
+    Both test views use the training class IDs; unseen test classes are rejected.
+
     Args:
         train_dir: Path to training directory.
         test_dir: Path to testing directory.
@@ -196,9 +214,8 @@ def create_distillation_dataloaders(
         train_dataloader, test_dataloader, class_names
     """
 
-    # Base datasets
-    base_train_dataset = datasets.ImageFolder(root=train_dir)
-    base_test_dataset = datasets.ImageFolder(root=test_dir)
+    base_train_dataset, base_test_dataset = _classification_image_folders(train_dir, test_dir)
+    class_names = base_train_dataset.classes
 
     # Optional sampling (train)
     if num_train_samples is not None:
@@ -224,13 +241,6 @@ def create_distillation_dataloaders(
         image_folder=base_test_dataset,
         transform_student=transform_student_test,
         transform_teacher=transform_teacher_test
-    )
-
-    # Extract class names
-    class_names = (
-        train_dataset.image_folder.classes
-        if isinstance(train_dataset.image_folder, datasets.ImageFolder)
-        else train_dataset.image_folder.dataset.classes
     )
 
     # Create dataloaders
@@ -452,28 +462,22 @@ def resample_data(data, labels, samples_0=None, samples_1=None):
     Returns:
         A subset of the dataset with the specified number of samples for each class.
     """
-    # Create a DataFrame for easier indexing
-    df = pd.DataFrame({"index": range(len(labels)), "label": labels})
+    labels = np.asarray(labels)
+    if labels.ndim != 1 or not np.isin(labels, [0, 1]).all():
+        raise ValueError("Binary resampling expects only class IDs 0 and 1.")
+
     sampled_indices = []
-    
-    # Process class 0
-    indices_0 = df[df["label"] == 0]["index"]
-    if samples_0 is not None:
-        sampled_indices.extend(
-            np.random.choice(indices_0, size=samples_0, replace=(len(indices_0) < samples_0))
-        )
-    else:
-        sampled_indices.extend(indices_0)
-    
-    # Process class 1
-    indices_1 = df[df["label"] == 1]["index"]
-    if samples_1 is not None:
-        sampled_indices.extend(
-            np.random.choice(indices_1, size=samples_1, replace=(len(indices_1) < samples_1))
-        )
-    else:
-        sampled_indices.extend(indices_1)
-    
+    for class_id, count in enumerate((samples_0, samples_1)):
+        indices = np.flatnonzero(labels == class_id)
+        if count is None:
+            sampled_indices.extend(indices)
+        elif count != 0:
+            # Missing holdout classes are valid unless the caller asks for
+            # positive samples from one of them.
+            if count > 0 and indices.size == 0:
+                raise ValueError(f"Requested {count} examples for class {class_id}, but it has no samples.")
+            sampled_indices.extend(np.random.choice(indices, size=count, replace=(indices.size < count)))
+
     # Shuffle sampled indices for randomness
     np.random.shuffle(sampled_indices)
     
@@ -497,6 +501,9 @@ def create_classification_dataloaders_with_resampling(
     """
     Creates training and testing DataLoaders with optional class balancing. It works for binary classification.
 
+    Class 0 and class 1 refer to the training class order in both splits.
+    A positive sample count cannot be requested for an absent class.
+
     Args:
         train_dir (str): Path to the training directory.
         test_dir (str): Path to the testing directory.
@@ -514,9 +521,9 @@ def create_classification_dataloaders_with_resampling(
         tuple: (train_dataloader, test_dataloader, class_names) 
                or (combined_dataloader, class_names) if combine_train_test=True.
     """
-    # Load datasets
-    train_data = datasets.ImageFolder(train_dir, transform=train_transform)
-    test_data = datasets.ImageFolder(test_dir, transform=test_transform)
+    train_data, test_data = _classification_image_folders(train_dir, test_dir, train_transform, test_transform)
+    if len(train_data.classes) > 2:
+        raise ValueError("Binary resampling supports at most two training classes.")
 
     # Extract labels
     train_labels = train_data.targets

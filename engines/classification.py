@@ -1634,6 +1634,9 @@ class ClassificationEngine(Common):
             
             # Setup test loss and test accuracy values
             len_dataloader = len(dataloader)
+            if not len_dataloader:
+                raise RuntimeError("No usable classification validation examples.")
+            valid_loss_batches = 0
             test_loss, test_acc, test_f1 = 0, 0, 0
             all_preds = []
             all_labels = []
@@ -1698,12 +1701,12 @@ class ClassificationEngine(Common):
 
                             # Calculate and accumulate loss
                             loss = self.loss_fn(y_pred, y)
-                            test_loss += loss.item()
-
-                            # Debug NaN/Inf loss
-                            if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
+                            # Reject the loss before it contributes to any validation metric.
+                            if not torch.isfinite(loss).all():
                                 self.warning(f"Loss is NaN/Inf at batch {batch}. Skipping...")
                                 continue
+                            test_loss += loss.item()
+                            valid_loss_batches += 1
 
                         # Calculate and accumulate accuracy
                         y_pred = y_pred.float() # Convert to float for stability
@@ -1774,12 +1777,12 @@ class ClassificationEngine(Common):
                             else:
                                 # DeiT-style distillation (two tokens)
                                 loss = self.loss_fn(y_pred, y_pred_dist, y_pred_tch, y, epoch)
-                            test_loss += loss.item()
-
-                            # Debug NaN/Inf loss
-                            if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
+                            # Reject the loss before it contributes to any validation metric.
+                            if not torch.isfinite(loss).all():
                                 self.warning(f"Loss is NaN/Inf at batch {batch}. Skipping...")
                                 continue
+                            test_loss += loss.item()
+                            valid_loss_batches += 1
 
                         # Calculate and accumulate accuracy
                         if y_pred_dist is None:
@@ -1793,8 +1796,11 @@ class ClassificationEngine(Common):
                         all_preds.append(torch.softmax(y_pred, dim=1).detach().cpu())
                         all_labels.append(y.detach().cpu())
 
+            if not valid_loss_batches:
+                raise RuntimeError("No usable classification validation examples.")
+
             # Adjust metrics to get average loss and accuracy per batch 
-            test_loss = test_loss / len_dataloader
+            test_loss = test_loss / valid_loss_batches
             test_acc = test_acc / len_dataloader
 
             # Final FPR calculation

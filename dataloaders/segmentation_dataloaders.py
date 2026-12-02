@@ -1,11 +1,12 @@
 """
-Contains functionality for creating PyTorch DataLoaders for object dectection.
+Contains functionality for creating PyTorch datasets for image segmentation.
 """
 
 import os
 import sys
 import torch
 import random
+from pathlib import Path
 #import numpy as np
 #import torchvision
 import torchvision.transforms as T
@@ -195,12 +196,46 @@ class SegmentationTransforms(Logger):
         return img, mask
 
 
-# Implement a class that processes the database
+_MASK_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".gif", ".webp"})
+_IMAGE_EXTENSIONS = _MASK_EXTENSIONS | {".bmp", ".dib", ".tif", ".tiff", ".pbm", ".pgm", ".ppm", ".pnm"}
+
+
+def _index_samples(directory, extensions, kind):
+    """Index visible sample files by case-sensitive filename stem."""
+    samples = {}
+    for path in sorted(directory.iterdir()):
+        if (
+            path.name.startswith(".")
+            or path.suffix.lower() not in extensions
+            or not path.is_file()
+        ):
+            continue
+        if path.stem in samples:
+            raise ValueError(
+                f"duplicate {kind} stem {path.stem!r} in {directory}: "
+                f"{samples[path.stem]!r} and {path.name!r}"
+            )
+        samples[path.stem] = path.name
+    return samples
+
+
+def _describe_stems(stems):
+    """Limit mismatch diagnostics for datasets with many unmatched files."""
+    stems = sorted(stems)
+    extra = f" (+{len(stems) - 5} more)" if len(stems) > 5 else ""
+    return ", ".join(stems[:5]) + extra
+
+
 class ProcessDatasetSegmentation(torch.utils.data.Dataset):
 
     """
-    Custom Dataset class for loading and processing image and mask pairs for object detection.
-    It supports applying transformations to the data during training.
+    Dataset for loading segmentation images and their masks.
+
+    Visible files with recognized image extensions are paired by exact filename
+    stem, independent of extension. Masks use torchvision's image formats;
+    prefer lossless PNG for class labels. Pairing is validated at construction:
+    duplicate stems, images without masks, and masks without images are errors.
+    Pairs are indexed in stem order. Unrelated files and subdirectories are ignored.
     """
 
     def __init__(
@@ -234,9 +269,22 @@ class ProcessDatasetSegmentation(torch.utils.data.Dataset):
         self.class_dictionary = class_dictionary
         self.num_classes = len(class_dictionary)
 
-        # load all image files, sorting them to ensure that they are aligned
-        self.imgs = list(sorted(os.listdir(os.path.join(root, image_path))))
-        self.masks = list(sorted(os.listdir(os.path.join(root, mask_path))))
+        images = _index_samples(Path(root) / image_path, _IMAGE_EXTENSIONS, "image")
+        masks = _index_samples(Path(root) / mask_path, _MASK_EXTENSIONS, "mask")
+        missing = images.keys() - masks.keys()
+        orphaned = masks.keys() - images.keys()
+        if missing or orphaned:
+            issues = []
+            if missing:
+                issues.append(f"missing masks for image stems: {_describe_stems(missing)}")
+            if orphaned:
+                issues.append(f"orphan mask stems: {_describe_stems(orphaned)}")
+            raise ValueError("Invalid segmentation dataset pairs: " + "; ".join(issues))
+
+        # Build both legacy filename lists from the same verified stem order.
+        stems = sorted(images)
+        self.imgs = [images[stem] for stem in stems]
+        self.masks = [masks[stem] for stem in stems]
 
     def __getitem__(self, idx):
 

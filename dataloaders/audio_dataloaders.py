@@ -18,6 +18,8 @@ from engines.common import Logger
 sys.path.append(os.path.abspath("../utils"))
 from utils.common_utils import set_seeds
 
+from dataloaders._class_labels import _holdout_label_remap
+
 NUM_WORKERS = os.cpu_count()
 
 
@@ -109,7 +111,7 @@ class AudioDataset(Dataset):
         self.classes = sorted([d for d in os.listdir(root_dir) if os.path.isdir(os.path.join(root_dir, d))])
 
         # Assign label indices based on sorted directory names
-        label_map = {class_name: idx for idx, class_name in enumerate(self.classes)}
+        self.class_to_idx = {class_name: idx for idx, class_name in enumerate(self.classes)}
 
         # Loop over each class and collect file paths for audio files (.wav).
         for class_name in self.classes:
@@ -117,7 +119,7 @@ class AudioDataset(Dataset):
             for file in os.listdir(class_path):
                 if file.endswith(".wav"):
                     self.files.append(os.path.join(class_path, file))
-                    self.labels.append(label_map[class_name])
+                    self.labels.append(self.class_to_idx[class_name])
 
     def __len__(self):
 
@@ -1175,6 +1177,18 @@ class AudioSpectrogramTransforms(Logger, torch.nn.Module):
 
 
 
+def _classification_audio_splits(train_dir, test_dir, train_transform, test_transform):
+    """Build audio splits whose labels both index the training class list."""
+    train_data = AudioDataset(root_dir=train_dir, transform=train_transform)
+    test_data = AudioDataset(root_dir=test_dir, transform=test_transform)
+    label_remap = _holdout_label_remap(train_data.class_to_idx, test_data.class_to_idx, test_dir)
+    # Use the shared IDs before any caller-requested subsampling.
+    test_data.labels = [label_remap[label] for label in test_data.labels]
+    test_data.classes = train_data.classes.copy()
+    test_data.class_to_idx = train_data.class_to_idx.copy()
+    return train_data, test_data
+
+
 # Function to create DataLoaders
 def create_dataloaders_waveform(
     train_dir: str,
@@ -1190,7 +1204,8 @@ def create_dataloaders_waveform(
 
     """ 
     Function to create DataLoaders for training and testing audio data. This function already aligns the lengths
-    of the audio waveforms.
+    of the audio waveforms. Test classes use training IDs and may be a subset,
+    but a test folder with a new class raises ValueError.
 
     Args:
         train_dir (str): Path to the training dataset directory.
@@ -1212,12 +1227,8 @@ def create_dataloaders_waveform(
 
     random.seed(random_seed)
 
-    # Create datasets
-    train_data = AudioDataset(root_dir=train_dir, transform=train_transform)
-    test_data = AudioDataset(root_dir=test_dir, transform=test_transform)
-
-    # Extract class names
-    class_names = train_data.classes  
+    train_data, test_data = _classification_audio_splits(train_dir, test_dir, train_transform, test_transform)
+    class_names = train_data.classes
 
     # Resample training data if num_train_samples is specified
     if num_train_samples is not None:
@@ -1265,7 +1276,8 @@ def create_dataloaders_spectrogram(
 
     """ 
     Function to create DataLoaders for training and testing audio data. This function already aligns the lengths
-    of the audio waveforms.
+    of the audio waveforms. Test classes use training IDs and may be a subset,
+    but a test folder with a new class raises ValueError.
 
     Args:
         train_dir (str): Path to the training dataset directory.
@@ -1287,12 +1299,8 @@ def create_dataloaders_spectrogram(
 
     random.seed(random_seed)
 
-    # Create datasets
-    train_data = AudioDataset(root_dir=train_dir, transform=train_transform)
-    test_data = AudioDataset(root_dir=test_dir, transform=test_transform)
-
-    # Extract class names
-    class_names = train_data.classes  
+    train_data, test_data = _classification_audio_splits(train_dir, test_dir, train_transform, test_transform)
+    class_names = train_data.classes
 
     # Resample training data if num_train_samples is specified
     if num_train_samples is not None:

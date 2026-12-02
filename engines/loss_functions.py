@@ -573,13 +573,15 @@ class DiceLoss(nn.Module):
     def __init__(self, num_classes=1, from_logits=True, eps=1e-6, reduction='mean'):
         
         """
-        Dice Loss for binary and multi-class segmentation (flattened version for global calculation).
+        Differentiable Dice loss for binary and multi-class segmentation.
         
         Args:
             num_classes (int): Number of classes (1 for binary segmentation, >1 for multi-class).
-            from_logits (bool): If True, applies sigmoid activation to predictions.
+            from_logits (bool): If True, applies sigmoid for binary predictions or
+                softmax over channels for multi-class predictions. Otherwise, expects probabilities.
             eps (float): Small constant for numerical stability.
-            reduction (str): Specifies the reduction method ('mean', 'sum', or None).
+            reduction (str or None): 'mean' or 'sum' across images and classes,
+                or None/'none' for one loss per image and class.
         """
         
         super(DiceLoss, self).__init__()
@@ -591,39 +593,29 @@ class DiceLoss(nn.Module):
     def forward(self, y_true, y_pred):
 
         """
-        Computes the Dice Loss by flattening both predictions and ground truth.
+        Computes soft Dice over the spatial dimensions of each image and class.
 
         Args:
             y_true: Ground truth labels (one-hot encoded for multi-class) -> shape (N, C, H, W)
-            y_pred: Model predictions (logits if from_logits=True) -> shape (N, C, H, W)
+            y_pred: Model logits or probabilities -> shape (N, C, H, W)
 
         Returns:
             Dice Loss value (lower is better).
         """
 
-        # Apply softmax / sigmoid
+        # Keep softmax and spatial sums in FP32 for low-precision multi-class masks:
+        # a single mask can contain more pixels than an FP16 sum can represent.
+        if self.num_classes > 1 and y_pred.dtype in (torch.float16, torch.bfloat16):
+            y_pred = y_pred.float()
+
+        # Apply softmax / sigmoid only when inputs are logits.
         if self.from_logits:
             y_pred = torch.softmax(y_pred, dim=1) if self.num_classes > 1 else torch.sigmoid(y_pred)
 
-        # Ensure ground truth is float for stability
-        y_true = y_true.float() 
-
-        # Binary case (num_classes == 1)
-        if self.num_classes == 1:
-
-            # Compute intersection and union
-            intersection = torch.sum(y_true * y_pred, dim=(2, 3))
-            union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred, dim=(2, 3))
-
-        # Multi-class case (num_classes > 1)
-        else:
-            # Convert predictions to one-hot-like representation
-            y_pred_one_hot = F.one_hot(torch.argmax(y_pred, dim=1), num_classes=self.num_classes)
-            y_pred_one_hot = y_pred_one_hot.permute(0, 3, 1, 2).float()  # Shape (B, C, H, W)
-
-            # Compute intersection and union
-            intersection = torch.sum(y_true * y_pred_one_hot, dim=(2, 3))
-            union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred_one_hot, dim=(2, 3))        
+        # Use soft predictions for both cases; an argmax would remove gradients.
+        y_true = y_true.float()
+        intersection = torch.sum(y_true * y_pred, dim=(2, 3))
+        union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred, dim=(2, 3))
         
         # Compute Dice coefficient
         dice = (2. * intersection + self.eps) / (union + self.eps)
@@ -632,7 +624,7 @@ class DiceLoss(nn.Module):
         dice = torch.clamp(dice, 0.0, 1.0)
         dice_loss = 1 - dice
 
-        # Reduce across classes
+        # Reduce across images and classes.
         if self.reduction == 'mean':
             return dice_loss.mean()
         elif self.reduction == 'sum':
@@ -647,9 +639,10 @@ class DiceCrossEntropyLoss(nn.Module):
     def __init__(self, num_classes=1, alpha=0.5, threshold=0.5, eps=1e-6, label_smoothing=0.1):
         
         """
-        Combines Dice Loss and Cross-Entropy Loss.
+        Combines soft Dice and cross-entropy loss on model logits.
         
         - alpha: weight factor (default: 0.5 means equal weight)
+        - threshold: legacy argument kept for compatibility; neither loss thresholds predictions.
         """
 
         super(DiceCrossEntropyLoss, self).__init__()
@@ -666,7 +659,8 @@ class DiceCrossEntropyLoss(nn.Module):
             self.ce_loss = nn.BCEWithLogitsLoss()
 
     def forward(self, y_pred, y_true):
-        dice_loss = DiceLoss(self.num_classes, self.threshold, self.eps)(y_true, y_pred)
+        # Cross-entropy expects logits, so Dice must convert them to probabilities.
+        dice_loss = DiceLoss(num_classes=self.num_classes, from_logits=True, eps=self.eps)(y_true, y_pred)
         ce_loss = self.ce_loss(y_pred, y_true.float())
         
         return self.alpha * dice_loss + (1 - self.alpha) * ce_loss

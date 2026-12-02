@@ -1382,6 +1382,9 @@ class RegressionEngine(Common):
             
             # Setup test loss and test R2 values
             len_dataloader = len(dataloader)
+            if not len_dataloader:
+                raise RuntimeError("No valid batches in regression validation.")
+            valid_loss_batches = 0
             test_loss, test_r2, test_plcc, test_srocc = 0, 0, 0, 0
             all_y_pred = []
             all_y = []
@@ -1442,12 +1445,12 @@ class RegressionEngine(Common):
 
                             # Calculate and accumulate loss
                             loss = self.loss_fn(y_pred, y)
-                            test_loss += loss.item()
-
-                            # Debug NaN/Inf loss
-                            if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
+                            # Reject the loss before it contributes to any validation metric.
+                            if not torch.isfinite(loss).all():
                                 self.warning(f"Loss is NaN/Inf at batch {batch}. Skipping...")
                                 continue
+                            test_loss += loss.item()
+                            valid_loss_batches += 1
 
                         # Calculate and accumulate R2
                         y_pred = y_pred.float().view(-1)                        
@@ -1495,12 +1498,12 @@ class RegressionEngine(Common):
 
                             # Calculate and accumulate loss
                             loss = self.loss_fn(y_pred, y_pred_tch, y)
-                            test_loss += loss.item()
-
-                            # Debug NaN/Inf loss
-                            if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
+                            # Reject the loss before it contributes to any validation metric.
+                            if not torch.isfinite(loss).all():
                                 self.warning(f"Loss is NaN/Inf at batch {batch}. Skipping...")
                                 continue
+                            test_loss += loss.item()
+                            valid_loss_batches += 1
 
                         # Calculate and accumulate R2
                         y_pred = y_pred.float().view(-1)                        
@@ -1509,12 +1512,15 @@ class RegressionEngine(Common):
                         all_y_pred.append(y_pred.detach().cpu())
                         all_y.append(y.detach().cpu())
 
+            if not valid_loss_batches:
+                raise RuntimeError("No valid batches in regression validation.")
+
             # Collect outputs
             all_y_pred = torch.cat(all_y_pred).numpy()
             all_y = torch.cat(all_y).numpy()
 
             # Adjust metrics to get average loss and R2 per batch 
-            test_loss = test_loss / len_dataloader
+            test_loss = test_loss / valid_loss_batches
             #test_r2 = test_rplot2 / len_dataloader
             test_r2 = r2_score(all_y, all_y_pred)
             test_plcc = pearsonr(all_y, all_y_pred)[0]

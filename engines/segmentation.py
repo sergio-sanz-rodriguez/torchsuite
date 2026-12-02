@@ -1139,6 +1139,9 @@ class SegmentationEngine(Common):
             
             # Setup test loss and test R2 values
             len_dataloader = len(dataloader)
+            if not len_dataloader:
+                raise RuntimeError("No valid batches in segmentation validation.")
+            valid_loss_batches = 0
             test_loss, test_dice, test_iou = 0, 0, 0            
 
             # Set inference context
@@ -1192,12 +1195,12 @@ class SegmentationEngine(Common):
 
                         # Calculate and accumulate loss
                         loss = self.loss_fn(y_pred, y)
-                        test_loss += loss.item()
-
-                        # Debug NaN/Inf loss
-                        if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
+                        # Reject the loss before it contributes to any validation metric.
+                        if not torch.isfinite(loss).all():
                             self.warning(f"Loss is NaN/Inf at batch {batch}. Skipping...")
                             continue
+                        test_loss += loss.item()
+                        valid_loss_batches += 1
 
                     # Calculate and accumulate metrics: dice, iou
                     y_pred = y_pred.float() # Convert to float for stability
@@ -1205,8 +1208,11 @@ class SegmentationEngine(Common):
                     test_iou +=  self.calculate_mask_similarity(y, y_pred, metric='iou', num_classes=self.num_classes) # This returns a cpu scalar
                     
             
+            if not valid_loss_batches:
+                raise RuntimeError("No valid batches in segmentation validation.")
+
             # Adjust metrics to get average loss and accuracy per batch 
-            test_loss = test_loss / len_dataloader
+            test_loss = test_loss / valid_loss_batches
             test_dice = test_dice / len_dataloader
             test_iou = test_iou / len_dataloader
 

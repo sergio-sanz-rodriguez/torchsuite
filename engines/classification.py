@@ -1320,6 +1320,9 @@ class ClassificationEngine(Common):
                         # Forward pass
                         y_pred = self.get_predictions(self.model(X))
                         
+                        if not accumulator.valid_predictions(batch, y_pred):
+                            continue
+
                         # Calculate the unscaled loss for this batch
                         loss = self.loss_fn(y_pred, y)
 
@@ -1327,10 +1330,13 @@ class ClassificationEngine(Common):
                     # Forward pass
                     y_pred = self.get_predictions(self.model(X))
                     
+                    if not accumulator.valid_predictions(batch, y_pred):
+                        continue
+
                     # Calculate the unscaled loss for this batch
                     loss = self.loss_fn(y_pred, y)
 
-                if not accumulator.backward(loss, batch, y_pred):
+                if not accumulator.backward(loss, batch):
                     continue
 
                 # Accumulate metrics
@@ -1365,6 +1371,9 @@ class ClassificationEngine(Common):
                         with torch.no_grad():
                             y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
 
+                        if not accumulator.valid_predictions(batch, y_pred, y_pred_dist, y_pred_tch):
+                            continue
+
                         # Calculate the unscaled loss for this batch
                         if y_pred_dist is None:
                             # Regular knowledge distillation
@@ -1381,6 +1390,9 @@ class ClassificationEngine(Common):
                     with torch.no_grad():
                         y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
                     
+                    if not accumulator.valid_predictions(batch, y_pred, y_pred_dist, y_pred_tch):
+                        continue
+
                     # Calculate the unscaled loss for this batch
                     if y_pred_dist is None:                          
                         # Regular knowledge distillation
@@ -1389,7 +1401,7 @@ class ClassificationEngine(Common):
                         # DeiT-style distillation (two tokens)
                         loss = self.loss_fn(y_pred, y_pred_dist, y_pred_tch, y, epoch)
 
-                if not accumulator.backward(loss, batch, y_pred, y_pred_dist, y_pred_tch):
+                if not accumulator.backward(loss, batch):
                     continue
 
                 # Accumulate metrics

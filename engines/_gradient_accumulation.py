@@ -20,11 +20,15 @@ class GradientAccumulator:
         self.batches = 0
         self.optimizer.zero_grad()
 
-    def backward(self, loss, batch, *predictions):
-        """Return False if this batch must not affect gradients or metrics."""
+    def valid_predictions(self, batch, *predictions):
+        """Reject invalid outputs before a criterion can update its own state."""
         if any(p is not None and not torch.isfinite(p).all() for p in predictions):
             self.engine.warning(f"Non-finite prediction at batch {batch}. Skipping batch...")
             return False
+        return True
+
+    def backward(self, loss, batch):
+        """Return False if the computed loss must not affect gradients or metrics."""
         if not torch.isfinite(loss).all():
             self.engine.warning(f"Non-finite loss at batch {batch}. Skipping batch...")
             return False

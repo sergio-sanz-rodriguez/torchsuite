@@ -1233,6 +1233,9 @@ class RegressionEngine(Common):
                         # Forward pass
                         y_pred = self.get_predictions(self.model(X))
                         
+                        if not accumulator.valid_predictions(batch, y_pred):
+                            continue
+
                         # Calculate the unscaled loss for this batch
                         loss = self.loss_fn(y_pred, y)
 
@@ -1240,10 +1243,13 @@ class RegressionEngine(Common):
                     # Forward pass
                     y_pred = self.get_predictions(self.model(X))
                     
+                    if not accumulator.valid_predictions(batch, y_pred):
+                        continue
+
                     # Calculate the unscaled loss for this batch
                     loss = self.loss_fn(y_pred, y)
 
-                if not accumulator.backward(loss, batch, y_pred):
+                if not accumulator.backward(loss, batch):
                     continue
 
                 # Accumulate metrics
@@ -1274,6 +1280,9 @@ class RegressionEngine(Common):
                         y_pred = self.get_predictions(self.model(X))
                         y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
 
+                        if not accumulator.valid_predictions(batch, y_pred, y_pred_tch):
+                            continue
+
                         # Calculate the unscaled loss for this batch
                         loss = self.loss_fn(y_pred, y_pred_tch, y)
 
@@ -1283,10 +1292,13 @@ class RegressionEngine(Common):
                     y_pred = self.get_predictions(self.model(X))
                     y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
                     
+                    if not accumulator.valid_predictions(batch, y_pred, y_pred_tch):
+                        continue
+
                     # Calculate the unscaled loss for this batch
                     loss = self.loss_fn(y_pred, y_pred_tch, y)
 
-                if not accumulator.backward(loss, batch, y_pred, y_pred_tch):
+                if not accumulator.backward(loss, batch):
                     continue
 
                 # Accumulate metrics

@@ -1060,6 +1060,9 @@ class SegmentationEngine(Common):
                     # Forward pass
                     y_pred = self.get_predictions(self.model(X))
                     
+                    if not accumulator.valid_predictions(batch, y_pred):
+                        continue
+
                     # Calculate the unscaled loss for this batch
                     loss = self.loss_fn(y_pred, y)
 
@@ -1067,10 +1070,13 @@ class SegmentationEngine(Common):
                 # Forward pass
                 y_pred = self.get_predictions(self.model(X))
                 
+                if not accumulator.valid_predictions(batch, y_pred):
+                    continue
+
                 # Calculate the unscaled loss for this batch
                 loss = self.loss_fn(y_pred, y)
 
-            if not accumulator.backward(loss, batch, y_pred):
+            if not accumulator.backward(loss, batch):
                 continue
 
             # Accumulate metrics

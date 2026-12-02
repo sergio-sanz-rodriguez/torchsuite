@@ -451,7 +451,7 @@ class DistillationLoss(nn.Module):
         ) * (T * T)
 
         hard_loss = self.ce_loss(student_logits, labels)
-        return self.alpha * hard_loss + (1 - self.alpha) * soft_loss
+        return alpha * hard_loss + (1.0 - alpha) * soft_loss
 
 
 # Image distillation (classification) Loss

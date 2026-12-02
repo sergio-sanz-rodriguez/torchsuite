@@ -17,6 +17,7 @@ import gzip
 import inspect
 import matplotlib.pyplot as plt
 import seaborn as sns
+from ._checkpoint import save_checkpoint_atomic
 from .common import Common, Colors
 from ._gradient_accumulation import GradientAccumulator
 from .loss_functions import DistillationLoss
@@ -1743,12 +1744,6 @@ class RegressionEngine(Common):
         """
         if self.resume:
             
-            # Define paths
-            final_path = self.checkpoint_path           # e.g., 'checkpoint.pth.gz'
-            temp_path = self.checkpoint_path + ".tmp"   # e.g., 'checkpoint.pth.gz.tmp'
-            backup_path = self.checkpoint_path + "_bk"  # e.g., 'checkpoint.pth.gz_bk'
-
-            # Create checkpoint
             checkpoint = {
                 'model_state': self.model.state_dict(),
                 'model_tch_state': self.model_teacher.state_dict() if self.use_distillation else None,
@@ -1781,31 +1776,7 @@ class RegressionEngine(Common):
                 }
             }
 
-            try:
-                # Save new checkpoint to a temporary file
-                with gzip.open(temp_path, 'wb') as f:
-                    torch.save(checkpoint, f)
-
-                # Move current checkpoint to backup (if exists)
-                if os.path.exists(final_path):
-                    os.replace(final_path, backup_path)
-
-                # Replace final path with the new checkpoint
-                os.replace(temp_path, final_path)
-
-                # Delete backup if everything went fine
-                if os.path.exists(backup_path):
-                    os.remove(backup_path)
-
-            except Exception as e:
-                self.error(f"Failed to save checkpoint: {str(e)}")
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)  # Clean up temp file
-                print.info("Original checkpoint is still safe.")
-                raise
-            
-            #finally:
-                #self.info(f"Saved {self.checkpoint_path} to resume training later.")
+            save_checkpoint_atomic(checkpoint, self.checkpoint_path)
 
     def _load_checkpoint(self):
 

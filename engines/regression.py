@@ -18,6 +18,7 @@ import inspect
 import matplotlib.pyplot as plt
 import seaborn as sns
 from .common import Common, Colors
+from ._gradient_accumulation import GradientAccumulator
 from .loss_functions import DistillationLoss
 from matplotlib.ticker import FuncFormatter
 from tqdm.auto import tqdm 
@@ -1211,7 +1212,7 @@ class RegressionEngine(Common):
         all_y = []
 
         # Loop through data loader data batches
-        self.optimizer.zero_grad()  # Clear gradients before starting
+        accumulator = GradientAccumulator(self, scaler)
         
         # Regular training
         if not(self.use_distillation):
@@ -1233,87 +1234,27 @@ class RegressionEngine(Common):
                         # Forward pass
                         y_pred = self.get_predictions(self.model(X))
                         
-                        # Check if the output has NaN or Inf values
-                        if torch.isnan(y_pred).any() or torch.isinf(y_pred).any():
-                            if self.enable_clipping:
-                                self.warning(f"y_pred is NaN or Inf at batch {batch}. Replacing Nans/Infs...")
-                                #y_pred = torch.clamp(y_pred, min=-1e5, max=1e5)
-                                y_pred = torch.nan_to_num(
-                                    y_pred,
-                                    nan=torch.mean(y_pred).item(), 
-                                    posinf=torch.max(y_pred).item(), 
-                                    neginf=torch.min(y_pred).item()
-                                    )
-                            else:
-                                self.warning(f"y_pred is NaN or Inf at batch {batch}. Skipping batch...")
-                                continue
-                        
-                        # Calculate loss, normalize by accumulation steps
-                        loss = self.loss_fn(y_pred, y) / self.accumulation_steps
-                    
-                        # Check for NaN or Inf in loss
-                        if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
-                            self.warning(f"Loss is NaN or Inf at batch {batch}. Skipping...")
+                        if not accumulator.valid_predictions(batch, y_pred):
                             continue
 
-                    # Backward pass with scaled gradients
-                    if self.debug_mode:
-                        # Use anomaly detection
-                        with torch.autograd.detect_anomaly():
-                            scaler.scale(loss).backward()
-                    else:
-                        scaler.scale(loss).backward()
+                        # Calculate the unscaled loss for this batch
+                        loss = self.loss_fn(y_pred, y)
 
                 else:
                     # Forward pass
                     y_pred = self.get_predictions(self.model(X))
                     
-                    # Calculate loss, normalize by accumulation steps
-                    loss = self.loss_fn(y_pred, y) / self.accumulation_steps
+                    if not accumulator.valid_predictions(batch, y_pred):
+                        continue
 
-                    # Backward pass
-                    loss.backward()
+                    # Calculate the unscaled loss for this batch
+                    loss = self.loss_fn(y_pred, y)
 
-                # Gradient cliping
-                if self.enable_clipping:
-                    # Apply clipping if needed
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-
-                # Perform optimizer step and clear gradients every accumulation_steps
-                if (batch + 1) % self.accumulation_steps == 0 or (batch + 1) == len_dataloader:
-
-                    if self.amp:
-
-                        # Gradient cliping
-                        if self.enable_clipping:
-                            # Unscale the gradients before performing any operations on them
-                            scaler.unscale_(self.optimizer)
-                            # Apply clipping if needed
-                            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                        
-                        # Check gradients for NaN or Inf values
-                        if self.debug_mode:
-                            for name, param in self.model.named_parameters():
-                                if param.grad is not None:
-                                    if torch.any(torch.isnan(param.grad)) or torch.any(torch.isinf(param.grad)):
-                                        self.warning(f"NaN or Inf gradient detected in {name} at batch {batch}.")
-                                        break
-
-                        # scaler.step() first unscales the gradients of the optimizer's assigned parameters.
-                        # If these gradients do not contain ``inf``s or ``NaN``s, optimizer.step() is then called,
-                        # otherwise, optimizer.step() is skipped.
-                        scaler.step(self.optimizer)
-                        scaler.update()
-
-                    else:
-                        # Optimizer step
-                        self.optimizer.step()
-
-                    # Optimizer zero grad
-                    self.optimizer.zero_grad()
+                if not accumulator.backward(loss, batch):
+                    continue
 
                 # Accumulate metrics
-                train_loss += loss.item() * self.accumulation_steps  # Scale back to original loss
+                train_loss += loss.item()
                 y_pred = y_pred.float().view(-1) # Convert to float for stability                
                 #train_r2 += self.calculate_r2(y, y_pred).item()
                 
@@ -1342,36 +1283,11 @@ class RegressionEngine(Common):
                         with torch.no_grad():
                             y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
 
-                        # Check if the output has NaN or Inf values
-                        if torch.isnan(y_pred).any() or torch.isinf(y_pred).any():
-                            if self.enable_clipping:
-                                self.warning(f"y_pred is NaN or Inf at batch {batch}. Replacing Nans/Infs...")
-                                #y_pred = torch.clamp(y_pred, min=-1e5, max=1e5)
-                                y_pred = torch.nan_to_num(
-                                    y_pred,
-                                    nan=torch.mean(y_pred).item(), 
-                                    posinf=torch.max(y_pred).item(), 
-                                    neginf=torch.min(y_pred).item()
-                                    )
-                            else:
-                                self.warning(f"y_pred is NaN or Inf at batch {batch}. Skipping batch...")
-                                continue
-                        
-                        # Calculate loss, normalize by accumulation steps
-                        loss = self.loss_fn(y_pred, y_pred_tch, y) / self.accumulation_steps
-                    
-                        # Check for NaN or Inf in loss
-                        if self.debug_mode and (torch.isnan(loss) or torch.isinf(loss)):
-                            self.warning(f"Loss is NaN or Inf at batch {batch}. Skipping...")
+                        if not accumulator.valid_predictions(batch, y_pred, y_pred_tch):
                             continue
 
-                    # Backward pass with scaled gradients
-                    if self.debug_mode:
-                        # Use anomaly detection
-                        with torch.autograd.detect_anomaly():
-                            scaler.scale(loss).backward()
-                    else:
-                        scaler.scale(loss).backward()
+                        # Calculate the unscaled loss for this batch
+                        loss = self.loss_fn(y_pred, y_pred_tch, y)
 
                 else:
 
@@ -1380,66 +1296,31 @@ class RegressionEngine(Common):
                     with torch.no_grad():
                         y_pred_tch = self.get_predictions(self.model_teacher(X_tch))
                     
-                    # Calculate loss, normalize by accumulation steps
-                    loss = self.loss_fn(y_pred, y_pred_tch, y) / self.accumulation_steps
+                    if not accumulator.valid_predictions(batch, y_pred, y_pred_tch):
+                        continue
 
-                    # Backward pass
-                    loss.backward()
+                    # Calculate the unscaled loss for this batch
+                    loss = self.loss_fn(y_pred, y_pred_tch, y)
 
-                # Gradient cliping
-                if self.enable_clipping:                    
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-
-                # Perform optimizer step and clear gradients every accumulation_steps
-                if (batch + 1) % self.accumulation_steps == 0 or (batch + 1) == len_dataloader:
-
-                    if self.amp:
-
-                        # Gradient cliping
-                        if self.enable_clipping:
-
-                            # Unscale the gradients before performing any operations on them
-                            scaler.unscale_(self.optimizer)
-
-                            # Apply clipping if needed
-                            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                        
-                        # Check gradients for NaN or Inf values
-                        if self.debug_mode:
-                            for name, param in self.model.named_parameters():
-                                if param.grad is not None:
-                                    if torch.any(torch.isnan(param.grad)) or torch.any(torch.isinf(param.grad)):
-                                        self.warning(f"NaN or Inf gradient detected in {name} at batch {batch}.")
-                                        break
-
-                        # scaler.step() first unscales the gradients of the optimizer's assigned parameters.
-                        # If these gradients do not contain ``inf``s or ``NaN``s, optimizer.step() is then called,
-                        # otherwise, optimizer.step() is skipped.
-                        scaler.step(self.optimizer)
-                        scaler.update()
-
-                    else:
-
-                        # Optimizer step
-                        self.optimizer.step()
-
-                    # Optimizer zero grad
-                    self.optimizer.zero_grad()
+                if not accumulator.backward(loss, batch):
+                    continue
 
                 # Accumulate metrics
-                train_loss += loss.item() * self.accumulation_steps  # Scale back to original loss
+                train_loss += loss.item()
                 y_pred = y_pred.float().view(-1) # Convert to float for stability                
                 #train_r2 += self.calculate_r2(y, y_pred).item()
                 
                 all_y_pred.append(y_pred.detach().cpu())
                 all_y.append(y.detach().cpu())
 
+        valid_batches = accumulator.finish()
+
         # Collect outputs
         all_y_pred = torch.cat(all_y_pred).numpy()
         all_y = torch.cat(all_y).numpy()
 
         # Adjust metrics to get average loss and R2 per batch
-        train_loss = train_loss / len_dataloader
+        train_loss = train_loss / valid_batches
         #train_r2 = train_r2 / len_dataloader
         train_r2 = r2_score(all_y, all_y_pred)
         train_plcc = pearsonr(all_y, all_y_pred)[0]

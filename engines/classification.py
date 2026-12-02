@@ -157,7 +157,7 @@ class ClassificationEngine(Common):
                 'acc':  ['acc', 'accuracy', 'Accuracy'],
                 'f1':   ['f1', 'f1', 'F1-Score'],
                 'fpr':  ['fpr', 'fpr_at_recall', f"FPR at {self.recall_threshold * 100}% recall"],
-                'pauc': ['pauc', 'pauc_at_recall', f"pAUC above {self.recall_threshold_pauc * 100}% recall"],
+                'pauc': ['pauc', 'pauc_low_fpr', f"pAUC at FPR ≤ {(1 - self.recall_threshold_pauc):.1%}"],
                 'time': ['time [s]', 'time', 'Time [MMmSSs]'],
                 'lr':   ['lr', 'lr', 'Learning Rate']            
             }

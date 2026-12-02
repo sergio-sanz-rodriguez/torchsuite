@@ -81,6 +81,34 @@ class CocoInstanceConversionTests(unittest.TestCase):
         self.assertEqual(target["boxes"].tolist(), [[0.0, 0.0, 11.0, 11.0]])
         self.assertTrue(torch.all(target["masks"] == 1).item())
 
+    def test_thin_polygons_are_filtered_without_losing_valid_targets(self):
+        # Both polygons have positive continuous area, but integer coordinates
+        # rasterize them as one column or one row respectively.
+        thin_column = [1, 1, 1.8, 1, 1.8, 4, 1, 4]
+        thin_row = [5, 2, 8, 2, 8, 2.8, 5, 2.8]
+        _, target = self.convert([
+            person(thin_column), person(square(7, 7)), person(thin_row),
+        ])
+        self.assertEqual(target["boxes"].tolist(), [[7.0, 7.0, 9.0, 9.0]])
+        expected_mask = torch.zeros((1, 12, 12), dtype=torch.uint8)
+        expected_mask[0, 7:10, 7:10] = 1
+        torch.testing.assert_close(target["masks"], expected_mask)
+        self.assertEqual(target["labels"].tolist(), [1])
+        self.assertEqual(target["area"].tolist(), [4.0])
+        self.assertEqual(target["iscrowd"].tolist(), [0])
+
+    def test_image_with_only_a_thin_instance_has_empty_detection_targets(self):
+        thin_column = [1, 1, 1.8, 1, 1.8, 4, 1, 4]
+        img, target = self.convert([person(thin_column)])
+        self.assertEqual(tuple(img.shape), (3, 12, 12))
+        self.assertEqual(tuple(target["boxes"].shape), (0, 4))
+        self.assertEqual(tuple(target["masks"].shape), (0, 12, 12))
+        self.assertEqual(target["boxes"].dtype, torch.float32)
+        self.assertEqual(target["masks"].dtype, torch.uint8)
+        for key in ("labels", "area", "iscrowd"):
+            with self.subTest(key=key):
+                self.assertEqual(tuple(target[key].shape), (0,))
+
     def test_instance_count_exceeding_png_range_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "at most 65535"):
             self.convert([person(square(1, 1))] * 65536)

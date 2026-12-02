@@ -9,6 +9,7 @@ import warnings
 import sys
 import torch.nn.functional as F
 from pathlib import Path
+from numbers import Integral
 from sklearn.metrics import precision_recall_curve, roc_curve, auc
 
 import warnings
@@ -136,6 +137,47 @@ class Logger:
         raise ValueError(message)
 
 
+def _recall_metric_array(values):
+    """Accept arrays, tensors and lists of batched tensors from the engines."""
+    if isinstance(values, (list, tuple)) and values and all(torch.is_tensor(item) for item in values):
+        values = torch.cat(values) if values[0].ndim else torch.stack(values)
+    if torch.is_tensor(values):
+        return values.detach().cpu().numpy()
+    return np.asarray(values)
+
+
+def _validate_recall_target(target):
+    if not 0 <= target <= 1:
+        raise ValueError("Recall target must be between 0 and 1.")
+
+
+def _recall_metric_inputs(y_true, scores, score_ndim):
+    y_true = _recall_metric_array(y_true)
+    scores = _recall_metric_array(scores)
+    if y_true.ndim != 1 or scores.ndim != score_ndim or y_true.shape[0] != scores.shape[0]:
+        raise ValueError("Expected one label per row of scores with matching sample counts.")
+    num_classes = 2 if score_ndim == 1 else scores.shape[1]
+    if not num_classes or not np.isin(y_true, np.arange(num_classes)).all():
+        raise ValueError("Labels must be integer class indices within the score columns.")
+    if not np.isfinite(scores).all():
+        raise ValueError("Scores must be finite.")
+    return y_true, scores
+
+
+def _binary_recall_threshold(positives, scores, recall_target):
+    if not positives.any():
+        return None
+    if recall_target == 0:
+        # +inf is above every finite score, so no sample is predicted positive.
+        return float("inf")
+
+    _, recall, thresholds = precision_recall_curve(positives, scores)
+    # PR appends a terminal recall value without a threshold. The preceding
+    # values are already aligned with the ascending thresholds.
+    indices = np.flatnonzero(recall[:-1] >= recall_target)
+    return float(thresholds[indices[-1]])
+
+
 # Common utility class
 class Common(Logger):
 
@@ -229,125 +271,90 @@ class Common(Logger):
         else:
             self.error("Invalid value for 'average'. Choose 'macro', 'weighted', or 'micro'.")
 
+    @staticmethod
     def calculate_threshold_at_recall(y_true, y_probs, recall_target=0.95):
+        """Return the highest threshold giving at least the target recall.
 
+        Binary labels use 1 for positives and 0 for negatives. A sample is
+        positive when its score is at least the threshold. Return infinity
+        for a zero recall target, or None if no positives are available.
         """
-        Compute threshold for class 1 such that recall >= recall_target.
-        y_true: (N_samples,), binary labels (0 for clean, 1 for dirty)
-        y_probs: (N_samples,), probabilities for class 1 (dirty)
-        """
+        _validate_recall_target(recall_target)
+        y_true, y_probs = _recall_metric_inputs(y_true, y_probs, score_ndim=1)
+        return _binary_recall_threshold(y_true == 1, y_probs, recall_target)
 
-        _, recall, thresholds = precision_recall_curve(y_true, y_probs)
-        
-        # Find the threshold with recall >= recall_target
-        idxs = np.where(recall >= recall_target)[0]
-        if len(idxs) == 0:
-            return None  # no threshold satisfies the recall condition
-        
-        # Select the *highest* threshold (i.e., most confident) that satisfies recall
-        selected_idx = idxs[-1] - 1 if idxs[-1] > 0 else 0
-        return thresholds[selected_idx]
-
+    @staticmethod
     def calculate_thresholds_at_recall(y_true, y_pred_probs, recall_target=0.95):
+        """Return one-vs-rest thresholds in score-column order.
 
+        A class with no positive examples gets None; zero target recall uses
+        infinity for classes with positives.
         """
-        Returns the threshold per class that achieves at least `recall_target`.
-        """
-
-        n_classes = y_pred_probs.shape[1]
-        thresholds_per_class = []
-
-        for class_idx in range(n_classes):
-            # Binary ground truth for current class
-            y_true_bin = (y_true == class_idx).cpu().numpy().astype(int)
-            y_scores = y_pred_probs[:, class_idx]
-
-            # Get PR curve
-            _, recall, thresholds = precision_recall_curve(y_true_bin, y_scores)
-
-            # Find threshold where recall >= recall_target
-            idxs = np.where(recall >= recall_target)[0]
-
-            if len(idxs) == 0:
-                thresholds_per_class.append(None)  # Cannot achieve desired recall
-            else:
-                # The threshold array is one element shorter than recall/precision
-                # So we subtract 1 from the index
-                selected_idx = idxs[-1] - 1 if idxs[-1] > 0 else 0
-                thresholds_per_class.append(thresholds[selected_idx])
-
-        return thresholds_per_class
+        _validate_recall_target(recall_target)
+        y_true, scores = _recall_metric_inputs(y_true, y_pred_probs, score_ndim=2)
+        return [
+            _binary_recall_threshold(y_true == class_idx, scores[:, class_idx], recall_target)
+            for class_idx in range(scores.shape[1])
+        ]
 
     def calculate_fpr_at_recall(self, y_true, y_pred_probs, recall_threshold):
-        
+        """Return the macro FPR at or above the target recall.
+
+        Average one-vs-rest classes with both positive and negative examples.
+        Return NaN if no class has enough support to define the metric.
         """
-        Calculates the False Positive Rate (FPR) at a specified recall threshold.
-        """
-
-        if not (0 <= recall_threshold <= 1):
-            self.error(f"'recall_threshold' must be between 0 and 1.")
-
-
-        if isinstance(y_pred_probs, list):
-            y_pred_probs = torch.cat(y_pred_probs)
-        if isinstance(y_true, list):
-            y_true = torch.cat(y_true)
-
-        n_classes = y_pred_probs.shape[1]
+        _validate_recall_target(recall_threshold)
+        y_true, scores = _recall_metric_inputs(y_true, y_pred_probs, score_ndim=2)
         fpr_per_class = []
+        for class_idx in range(scores.shape[1]):
+            positives = y_true == class_idx
+            negatives = ~positives
+            if not positives.any() or not negatives.any():
+                continue
+            class_scores = scores[:, class_idx]
+            threshold = _binary_recall_threshold(positives, class_scores, recall_threshold)
+            fpr_per_class.append(np.mean(class_scores[negatives] >= threshold))
 
-        for class_idx in range(n_classes):
-            y_true_bin = (y_true == class_idx).int().detach().numpy()
-            y_scores = y_pred_probs[:, class_idx].detach().numpy()
+        return float(np.mean(fpr_per_class)) if fpr_per_class else float("nan")
 
-            _, recall, thresholds = precision_recall_curve(y_true_bin, y_scores)
+    def calculate_pauc_at_recall(self, y_true, y_pred_probs, recall_threshold=0.80, num_classes=None):
+        """Return the macro partial ROC area for FPR <= 1 - recall_threshold.
 
-            idx = np.where(recall >= recall_threshold)[0]
-            if len(idx) > 0:
-                threshold = thresholds[idx[-1]]
-                fp = np.sum((y_scores >= threshold) & (y_true_bin == 0))
-                tn = np.sum((y_scores < threshold) & (y_true_bin == 0))
-                fpr = fp / (fp + tn) if (fp + tn) > 0 else 0
-            else:
-                fpr = 0  
-
-            fpr_per_class.append(fpr)
-
-        return np.mean(fpr_per_class)
-
-    def calculate_pauc_at_recall(self, y_true, y_pred_probs, recall_threshold=0.80, num_classes=101):
-        
+        The parameter name is retained for compatibility. This is the
+        unnormalized area over a low false-positive-rate interval, not the
+        area above a recall floor. A setting of 1 gives a zero-width interval;
+        a setting of 0 gives full ROC AUC. By default all score columns are
+        included; an explicit num_classes selects the leading columns.
+        Classes without positives or negatives are excluded. Return NaN if
+        no class has enough support.
         """
-        Calculates the Partial AUC for multi-class classification at the given recall threshold.
-        """
+        _validate_recall_target(recall_threshold)
+        y_true, scores = _recall_metric_inputs(y_true, y_pred_probs, score_ndim=2)
+        if num_classes is None:
+            num_classes = scores.shape[1]
+        if not isinstance(num_classes, Integral) or not 1 <= num_classes <= scores.shape[1]:
+            raise ValueError("num_classes must be an integer between 1 and the number of score columns.")
 
-        y_true = np.asarray(y_true)
-        y_pred_probs = np.asarray(y_pred_probs)
-
+        max_fpr = 1.0 - recall_threshold
         partial_auc_values = []
-
         for class_idx in range(num_classes):
-            y_true_bin = (y_true == class_idx).astype(int)
-            y_scores_class = y_pred_probs[:, class_idx]
+            positives = y_true == class_idx
+            if not positives.any() or positives.all():
+                continue
+            if max_fpr == 0:
+                partial_auc_values.append(0.0)
+                continue
 
-            fpr, tpr, _ = roc_curve(y_true_bin, y_scores_class)
+            fpr, tpr, _ = roc_curve(positives, scores[:, class_idx])
+            stop = np.searchsorted(fpr, max_fpr, side="right")
+            if stop < len(fpr):
+                # Keep the historical linear interpolation at the upper FPR bound.
+                tpr_at_limit = np.interp(max_fpr, fpr[stop - 1:stop + 1], tpr[stop - 1:stop + 1])
+                fpr = np.append(fpr[:stop], max_fpr)
+                tpr = np.append(tpr[:stop], tpr_at_limit)
+            partial_auc_values.append(auc(fpr, tpr))
 
-            max_fpr = 1 - recall_threshold
-            stop_index = np.searchsorted(fpr, max_fpr, side='right')
-
-            if stop_index < len(fpr):
-                fpr_interp_points = [fpr[stop_index - 1], fpr[stop_index]]
-                tpr_interp_points = [tpr[stop_index - 1], tpr[stop_index]]
-                tpr = np.append(tpr[:stop_index], np.interp(max_fpr, fpr_interp_points, tpr_interp_points))
-                fpr = np.append(fpr[:stop_index], max_fpr)
-            else:
-                tpr = np.append(tpr, 1.0)
-                fpr = np.append(fpr, max_fpr)
-
-            partial_auc_value = auc(fpr, tpr)
-            partial_auc_values.append(partial_auc_value)
-
-        return np.mean(partial_auc_values)
+        return float(np.mean(partial_auc_values)) if partial_auc_values else float("nan")
 
     def calculate_r2(self, y_true, y_pred):
 

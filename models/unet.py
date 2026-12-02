@@ -178,7 +178,7 @@ class UNetVanilla(nn.Module):
 
     Example Usage:
     --------------
-    model = UNetStandard(in_channels=3, num_classes=1)
+    model = UNetVanilla(in_channels=3, num_classes=1)
     """   
 
     def __init__(self, in_channels, num_classes):
@@ -301,7 +301,7 @@ def clone_and_move_repo():
     return __available_models__
 
 def create_unet(
-    model_type='standard',
+    model_type='vanilla',
     in_channels=3,
     num_classes=1,
     print_available_models=False,
@@ -313,12 +313,14 @@ def create_unet(
     This function supports three types of UNet models:
     - 'enhanced': Instantiates `UNetEnhanced`.
         Kwargs: num_layers (default: 5), batch_norm (default=True)
-    - 'vanilla': Instantiates `UNetVanilla`.
+    - 'vanilla': Instantiates `UNetVanilla` (the default).
     - 'pretrained': Loads a pretrained UNet model from an external repository.
         https://github.com/mberkay0/pretrained-backbones-unet.git
         Kwargs (some): backbone (default: 'resnet50'), pretrained (default: True), encoder_freeze (default: False)
     If `model_type` is 'pretrained', it ensures the required model file is 
     available by cloning the repository if necessary.
+    The legacy names 'flexible' and 'standard' remain aliases for 'enhanced'
+    and 'vanilla', respectively.
 
     Args:
         model_type (str): The type of UNet model to create ('enhanced', 'vanilla', or 'pretrained').
@@ -334,14 +336,16 @@ def create_unet(
         ValueError: If an invalid `model_type` is provided.
     """
 
+    model_type = {"flexible": "enhanced", "standard": "vanilla"}.get(model_type, model_type)
+
     if model_type == "enhanced":
-        model = UNetFlexible(
+        model = UNetEnhanced(
             in_channels=in_channels,
             num_classes=num_classes,
             **kwargs
         )
     elif model_type == "vanilla":
-        model = UNetStandard(
+        model = UNetVanilla(
             in_channels=in_channels,
             num_classes=num_classes
         )
@@ -364,7 +368,7 @@ def create_unet(
             **kwargs
         )
     else:
-        raise ValueError(f"Invalid model_type: {model_type}. Choose from 'flexible', 'standard', or 'pretrained'.")
+        raise ValueError(f"Invalid model_type: {model_type}. Choose from 'enhanced', 'vanilla', or 'pretrained'.")
     
     print(f"Model ``{model_type}`` created sucessfully!")
 

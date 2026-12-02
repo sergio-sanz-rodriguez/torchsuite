@@ -2078,11 +2078,7 @@ class ClassificationEngine(Common):
                 }
             }
 
-            try:
-                save_checkpoint_atomic(checkpoint, self.checkpoint_path)
-            except Exception as e:
-                self.error(f"Failed to save checkpoint: {e}")
-                raise
+            save_checkpoint_atomic(checkpoint, self.checkpoint_path)
 
     def _load_checkpoint(self):
 

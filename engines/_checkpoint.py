@@ -25,5 +25,12 @@ def save_checkpoint_atomic(checkpoint, checkpoint_path):
             os.fsync(temporary.fileno())
         # One replace leaves the previous checkpoint accessible if it fails.
         os.replace(temporary.name, destination)
-    finally:
-        Path(temporary.name).unlink(missing_ok=True)
+    except BaseException:
+        # Cleanup is best effort: a second filesystem error must not hide the
+        # original write/replace failure. Successful replacement already moved
+        # the temporary file, so no cleanup is needed on the success path.
+        try:
+            Path(temporary.name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

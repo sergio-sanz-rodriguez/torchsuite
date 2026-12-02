@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import List, Union
 from IPython.display import clear_output, display, HTML
 from timeit import default_timer as timer
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 try:
     from torch.amp import GradScaler, autocast
 except ImportError:
@@ -1245,6 +1245,31 @@ class ObjectDetectionEngine(Common):
         self.results["train_time [s]"].append(elapsed_time)        
         self.results["lr"].append(lr)
 
+    @contextmanager
+    def _validation_loss_mode(self):
+        """Enable detector loss branches without updating BatchNorm buffers."""
+
+        previous_modes = [(module, module.training) for module in self.model.modules()]
+        batch_norm_types = (
+            torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d,
+            torch.nn.SyncBatchNorm, torch.nn.LazyBatchNorm1d,
+            torch.nn.LazyBatchNorm2d, torch.nn.LazyBatchNorm3d,
+        )
+
+        try:
+            # Torchvision detectors and their RPN/ROI heads return loss only in
+            # training mode. BatchNorm can still update its statistics under
+            # no_grad(), so keep those layers in evaluation mode.
+            self.model.train()
+            for module, _ in previous_modes:
+                if isinstance(module, batch_norm_types):
+                    module.eval()
+            yield
+        finally:
+            # Restore each flag without recursively resetting mixed child modes.
+            for module, was_training in previous_modes:
+                module.training = was_training
+
     # Validation/test step for a single epoch
     def _test_step(
         self,
@@ -1267,32 +1292,15 @@ class ObjectDetectionEngine(Common):
             # Get test dataloader
             dataloader = self.dataloaders['test']
 
-            # Put model in train mode, otherwise loss results are not generated
-            self.model.train()
-           
-            # Setup test loss and test accuracy values
             len_dataloader = len(dataloader)
             test_loss = 0
             test_loss_dict = {}
+            valid_batches = 0
 
-            # Set inference context
-            try:
-                inference_context = torch.inference_mode()
-                with torch.inference_mode():
-                    # Load the first image and add the batch dimension
-                    data = dataloader.dataset[0]
-                    image, targets = data
-                    image = image.unsqueeze(0)  # Add batch dimension
-                    image, targets = self._prepare_data((image, targets))                    
-                    check = self.model(image, targets)
-                    
-            except RuntimeError:
-                inference_context = torch.no_grad()
-                #self.warning(f"torch.inference_mode() check caused an issue. Falling back to torch.no_grad().")
-
-            # Turn on inference context manager 
-            with inference_context:
-                                
+            # no_grad() works for detectors that cannot use inference_mode().
+            # Process only real batches; probing dataset[0] can repeat a valid
+            # forward or fail before the loader can skip an invalid sample.
+            with self._validation_loss_mode(), torch.no_grad():
                 # Loop through DataLoader batches
                 for batch, data in self._progress_bar(
                     dataloader=dataloader,
@@ -1301,7 +1309,7 @@ class ObjectDetectionEngine(Common):
                     stage='test'):
 
                     # Skip empty batches            
-                    if data[0] == None or data[1] == None:
+                    if data[0] is None or data[1] is None:
                         continue
                     images, targets = self._prepare_data(data)                        
                     
@@ -1315,35 +1323,33 @@ class ObjectDetectionEngine(Common):
                             self.warning(f"Skipping batch: {e}")
                             continue
 
-                        # Calculate the overall loss
-                        loss = sum(item for item in loss_dict.values())
-                        
-                        # Check if the output has NaN or Inf values
-                        if torch.isnan(loss).any() or torch.isinf(loss).any():
-                            if self.enable_clipping:
-                                self.warning(f"Loss is NaN or Inf at batch {batch}. Replacing Nans/Infs...")                            
-                                loss = torch.nan_to_num(
-                                    loss,
-                                    nan=torch.mean(loss).item(), 
-                                    posinf=torch.max(loss).item(), 
-                                    neginf=torch.min(loss).item()
-                                    )
-                            else:
-                                self.warning(f"Loss is NaN or Inf at batch {batch}. Skipping batch...")
-                                continue
-                        
+                        if not loss_dict:
+                            self.warning(f"No loss values at batch {batch}. Skipping batch...")
+                            continue
+
+                        # Gradient clipping is a training option, not a way to
+                        # repair a validation score. Exclude non-finite losses.
+                        loss = sum(loss_dict.values())
+                        if not torch.isfinite(loss).all():
+                            self.warning(f"Non-finite validation loss at batch {batch}. Skipping batch...")
+                            continue
+
                         # Accumulate individual component losses
                         for loss_name, loss_value in loss_dict.items():
                             if loss_name in test_loss_dict:
                                 test_loss_dict[loss_name] += loss_value.item()
                             else:
                                 test_loss_dict[loss_name] = loss_value.item()
-                        test_loss += loss.item() 
-                        
-            # Adjust metrics to get average losses per batch
+                        test_loss += loss.item()
+                        valid_batches += 1
+
+            # Skipped batches contribute neither loss nor weight. With no
+            # valid batches, fail before publishing a score or stepping LR.
+            if not valid_batches:
+                raise RuntimeError("No valid batches in object-detection validation.")
             for loss_name in test_loss_dict:
-                test_loss_dict[loss_name] /= len_dataloader
-            test_loss /= len_dataloader
+                test_loss_dict[loss_name] /= valid_batches
+            test_loss /= valid_batches
             test_loss_dict.update({"total_loss": test_loss})
             
             # Remove variables

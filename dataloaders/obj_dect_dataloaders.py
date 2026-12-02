@@ -91,9 +91,9 @@ class ProcessDataset(Dataset):
         # Instances are encoded as different colors
         obj_ids = torch.unique(mask)
         
-        # First id is the background, so remove it
-        obj_ids = obj_ids[1:]
-        num_objs = len(obj_ids)
+        # Background is ID 0, which need not occur if objects fill the image.
+        if obj_ids.numel() and obj_ids[0].item() == 0:
+            obj_ids = obj_ids[1:]
 
         # Remap objects ids to be sequencital from 1 to num_objs
         id_map = {old_id.item(): new_id + 1 for new_id, old_id in enumerate(obj_ids)}
@@ -110,10 +110,15 @@ class ProcessDataset(Dataset):
         #labels = obj_ids
         labels = torch.clamp(remapped_ids, max=self.num_classes)    
 
+        # A mask confined to one row or column gives a zero-area XYXY box.
+        # Filter every matching instance field rather than changing valid boxes.
+        keep = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+        boxes, masks, labels = boxes[keep], masks[keep], labels[keep]
+
         image_id = idx
         area = (boxes[:, 3] - boxes[:, 1]) * (boxes[:, 2] - boxes[:, 0])
-        # Suppose all instances are not crowd
-        iscrowd = torch.zeros((num_objs,), dtype=torch.int64)
+        # These mask instances are not marked as crowd annotations.
+        iscrowd = torch.zeros((boxes.shape[0],), dtype=torch.int64)
 
         # Wrap sample and targets into torchvision tv_tensors:
         img = tv_tensors.Image(img)

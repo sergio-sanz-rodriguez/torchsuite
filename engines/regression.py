@@ -17,6 +17,7 @@ import gzip
 import inspect
 import matplotlib.pyplot as plt
 import seaborn as sns
+from ._checkpoint import save_checkpoint_atomic
 from .common import Common, Colors
 from ._gradient_accumulation import GradientAccumulator
 from .loss_functions import DistillationLoss
@@ -1743,12 +1744,6 @@ class RegressionEngine(Common):
         """
         if self.resume:
             
-            # Define paths
-            final_path = self.checkpoint_path           # e.g., 'checkpoint.pth.gz'
-            temp_path = self.checkpoint_path + ".tmp"   # e.g., 'checkpoint.pth.gz.tmp'
-            backup_path = self.checkpoint_path + "_bk"  # e.g., 'checkpoint.pth.gz_bk'
-
-            # Create checkpoint
             checkpoint = {
                 'model_state': self.model.state_dict(),
                 'model_tch_state': self.model_teacher.state_dict() if self.use_distillation else None,
@@ -1781,31 +1776,7 @@ class RegressionEngine(Common):
                 }
             }
 
-            try:
-                # Save new checkpoint to a temporary file
-                with gzip.open(temp_path, 'wb') as f:
-                    torch.save(checkpoint, f)
-
-                # Move current checkpoint to backup (if exists)
-                if os.path.exists(final_path):
-                    os.replace(final_path, backup_path)
-
-                # Replace final path with the new checkpoint
-                os.replace(temp_path, final_path)
-
-                # Delete backup if everything went fine
-                if os.path.exists(backup_path):
-                    os.remove(backup_path)
-
-            except Exception as e:
-                self.error(f"Failed to save checkpoint: {str(e)}")
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)  # Clean up temp file
-                print.info("Original checkpoint is still safe.")
-                raise
-            
-            #finally:
-                #self.info(f"Saved {self.checkpoint_path} to resume training later.")
+            save_checkpoint_atomic(checkpoint, self.checkpoint_path)
 
     def _load_checkpoint(self):
 
@@ -2153,7 +2124,7 @@ class RegressionEngine(Common):
             model_state: specifies the model to use for making predictions. "loss", "acc", "fpr", "pauc", "last" (default), "all", an integer
 
         Returns:
-            (list): All of the predicted class labels represented by prediction probabilities (softmax)
+            torch.Tensor: CPU tensor of regression predictions.
         """
 
         self.info(f"Checking arguments...")
@@ -2161,83 +2132,9 @@ class RegressionEngine(Common):
         # Select model to use
         model = self._load_inference_model(model_state)          
 
-        y_preds = []
         model.eval()
         model.to(self.device)
-
-        self.info(f"Checking dataloader...")
-
-        # Set inference context
-        try:
-            inference_context = torch.inference_mode()
-            with torch.inference_mode():                                
-                # Load the first image
-                data = dataloader.dataset[0]
-                X = data[0].unsqueeze(0) # Add batch dimension to the image
-                if X.ndimension() == 3 and X.shape[1] == 1:
-                    X = X.squeeze(1)
-                check = self.get_predictions(model(X.to(self.device)))
-            
-        except RuntimeError:
-            inference_context = torch.no_grad()
-            #self.warning(f"torch.inference_mode() check caused an issue. Falling back to torch.no_grad().")
-
-        # Free up unused GPU memory after shape-checking
-        torch.cuda.empty_cache()
-
-        # Attempt a forward pass to check if the shape of X is compatible
-        with inference_context:
-            try:
-
-                # Load the first image
-                data = dataloader.dataset[0]
-                # Here is where the model will "complain" if the shape is incorrect
-                X = data[0].unsqueeze(0) # Add batch dimension to the image
-                check = self.get_predictions(model(X.to(self.device)))
-
-            except Exception as e:
-
-                # If the shape is wrong, reshape X and try again
-                match = re.search(r"got input of size: (\[[^\]]+\])", str(e))
-                if match:
-                    self.warning(f"Wrong input shape: {match.group(1)}. Attempting to reshape X.")
-                else:
-                    self.warning(f"Attempting to reshape X.")
-
-                # Check the current shape of X and attempt a fix
-                if X.ndimension() == 3 and X.shape[1] == 1:  # [batch_size, 1, time_steps]
-                    self.squeeze_dim = True
-                elif X.ndimension() == 2:  # [batch_size, time_steps]
-                    pass  # No change needed
-                else:
-                    self.error(f"Unexpected input shape after exception handling: {X.shape}")
-        
-        # Free up unused GPU memory after shape-checking
-        torch.cuda.empty_cache()
-
-        self.info(f"Verification complete! Predition beggins.")
-
-        # Turn on inference context manager 
-        with inference_context:
-            
-            for _, data in self._progress_bar(
-                dataloader=dataloader,
-                total=len(dataloader),
-                stage='inference'
-                ):
-
-                # Send data and targets to target device
-                X = data[0]
-                X = self._squeeze(X.to(self.device))                
-                
-                # Perform forward pass
-                y_pred = self.get_predictions(model(X))                
-
-                # Put predictions on CPU for evaluation
-                y_preds.append(y_pred.cpu())
-        
-        # Concatenate list of predictions into a tensor
-        return torch.cat(y_preds)
+        return self._batched_predictions(model, dataloader)
 
     def predict_and_store(
         self,

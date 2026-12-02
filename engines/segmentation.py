@@ -17,6 +17,7 @@ import torchvision.ops as ops
 import torch.nn.functional as F
 from . import loss_functions
 from matplotlib.ticker import FuncFormatter
+from ._checkpoint import save_checkpoint_atomic
 from .common import Common, Colors
 from ._gradient_accumulation import GradientAccumulator
 from tqdm.auto import tqdm 
@@ -1414,11 +1415,6 @@ class SegmentationEngine(Common):
 
         if self.resume:            
 
-            # Define paths
-            final_path = self.checkpoint_path           # e.g., 'checkpoint.pth.gz'
-            temp_path = self.checkpoint_path + ".tmp"   # e.g., 'checkpoint.pth.gz.tmp'
-            backup_path = self.checkpoint_path + "_bk"  # e.g., 'checkpoint.pth.gz_bk'
-
             checkpoint = {
                 'model_state': self.model.state_dict(),            
                 'optimizer_state': self.optimizer.state_dict(),
@@ -1448,31 +1444,7 @@ class SegmentationEngine(Common):
                 }
             }
 
-            try:
-                # Save new checkpoint to a temporary file
-                with gzip.open(temp_path, 'wb') as f:
-                    torch.save(checkpoint, f)
-
-                # Move current checkpoint to backup (if exists)
-                if os.path.exists(final_path):
-                    os.replace(final_path, backup_path)
-
-                # Replace final path with the new checkpoint
-                os.replace(temp_path, final_path)
-
-                # Delete backup if everything went fine
-                if os.path.exists(backup_path):
-                    os.remove(backup_path)
-
-            except Exception as e:
-                self.error(f"Failed to save checkpoint: {str(e)}")
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)  # Clean up temp file
-                print.info("Original checkpoint is still safe.")
-                raise
-        
-            #finally:
-                #self.info(f"Saved {self.checkpoint_path} to resume training later.")
+            save_checkpoint_atomic(checkpoint, self.checkpoint_path)
 
     def _load_checkpoint(self):
 
@@ -1783,15 +1755,22 @@ class SegmentationEngine(Common):
         ) -> torch.Tensor:
 
         """
-        Predicts classes for a given dataset using a trained model.
+        Predicts segmentation masks while preserving the dataloader's batches.
 
         Args:
             dataloader (torch.utils.data.DataLoader): The dataset to predict on.
-            model_state: specifies the model to use for making predictions. "loss", "acc", "fpr", "pauc", "last" (default), "all", an integer
-            output_type (str): The type of output to return. Either "softmax", "logits", or "argmax".            
+            num_classes (int): Number of channels in the one-hot output.
+            model_state: Model to use: "loss", "dice", "iou", "last" (default),
+                "all", or an integer epoch.
+            output_type (str): "softmax" probabilities, "argmax" class indices,
+                or "onehot" binary masks (default).
 
         Returns:
-            (list): All of the predicted class labels represented by prediction probabilities (softmax)
+            torch.Tensor: CPU tensor with shape (num_batches, batch_size, C, H, W)
+                for "softmax" and "onehot", or (num_batches, batch_size, H, W)
+                for "argmax". One-hot masks are float32 and class indices are
+                int64. A partial final batch is padded with zeros along its
+                batch dimension, preserving the existing one-hot output contract.
         """
 
         self.info(f"Checking arguments...")
@@ -1799,10 +1778,10 @@ class SegmentationEngine(Common):
         # Select model to use
         model = self._load_inference_model(model_state)          
 
-        # Check output_max
+        # Check output_type
         valid_output_types = {"softmax", "argmax", "onehot"}
         if output_type not in valid_output_types:
-            self.error(f"Invalid output_max value: {output_type}. Must be one of {valid_output_types}.")
+            self.error(f"Invalid output_type value: {output_type}. Must be one of {valid_output_types}.")
         
         # Initialize output list and prepare the model to work in inference mode
         y_preds = []
@@ -1813,55 +1792,44 @@ class SegmentationEngine(Common):
         batch_size = dataloader.batch_size
         self.num_classes = num_classes
 
-        self.info(f"Checking dataloader...")
+        self.info("Making predictions...")
+        inference_context = torch.inference_mode
+        for _, data in self._progress_bar(
+            dataloader=dataloader, total=len(dataloader), stage='inference'
+        ):
+            X = data[0].to(self.device)
+            # Use the first real batch for compatibility checks, rather than a
+            # separate dataset[0] forward that may not belong to this sampler.
+            try:
+                with inference_context():
+                    logits = self.get_predictions(model(X))
+            except RuntimeError:
+                # Preserve the existing startup fallback for models that are
+                # incompatible with inference_mode, without guessing their
+                # backend-specific exception wording.
+                if y_preds or inference_context is not torch.inference_mode:
+                    raise
+                self.warning("First prediction failed; retrying with torch.no_grad().")
+                inference_context = torch.no_grad
+                with inference_context():
+                    logits = self.get_predictions(model(X))
 
-        # Set inference context
-        try:
-            inference_context = torch.inference_mode()
-            with torch.inference_mode():                                
-                # Load the first image
-                data = dataloader.dataset[0]
-                X = data[0].unsqueeze(0) # Add batch dimension to the image                
-                check = self.get_predictions(model(X.to(self.device)))
-            
-        except RuntimeError:
-            inference_context = torch.no_grad()
-            #self.warning(f"torch.inference_mode() check caused an issue. Falling back to torch.no_grad().")
-
-        # Free up unused GPU memory after shape-checking
-        torch.cuda.empty_cache()
-
-        self.info(f"Verification complete! Predition beggins.")
-
-        # Turn on inference context manager 
-        with inference_context:
-            for batch, (X, y) in self._progress_bar(
-                dataloader=dataloader,
-                total=len(dataloader),
-                stage='inference'
-                ):
-
-                # Send data and targets to target device
-                X, y = X.to(self.device), y.to(self.device)
-                
-                # Do the forward pass
+            with inference_context():
                 if output_type == "softmax":
-                    y_pred = torch.argmax(model(X), dim=1)
-                elif output_type == "onehot":
+                    y_pred = torch.softmax(logits, dim=1)
+                elif output_type == "argmax":
+                    y_pred = torch.argmax(logits, dim=1)
+                else:
                     y_pred = F.one_hot(
-                        torch.argmax(model(X), dim=1),
-                        num_classes=num_classes
-                        ).permute(0, 3, 1, 2).float()  # Shape (B, C, H, W)
-                
-                if y_pred.shape[0] != batch_size:
-            
-                    # Pad with zeros along the channel dimension if there are fewer channelS
+                        torch.argmax(logits, dim=1), num_classes=num_classes
+                    ).permute(0, 3, 1, 2).float()
+
+                if y_pred.shape[0] < batch_size:
                     pad_size = batch_size - y_pred.shape[0]
-                    padding = torch.zeros(pad_size, y_pred.shape[1], y_pred.shape[2], y_pred.shape[3], device=self.device)
+                    padding = y_pred.new_zeros((pad_size,) + y_pred.shape[1:])
                     y_pred = torch.cat((y_pred, padding), dim=0)
-                
-                # Put predictions on CPU for evaluation
                 y_preds.append(y_pred.unsqueeze(0).cpu())
 
-        # Concatenate list of predictions into a tensor
+        if not y_preds:
+            self.error("Prediction dataloader yielded no batches.")
         return torch.cat(y_preds, dim=0)

@@ -40,7 +40,10 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
     """
     Converts the COCO dataset to match the PennFudanPed dataset format.
     - Saves only pedestrian images.
-    - Creates binary segmentation masks for pedestrians.
+    - Creates instance masks: background is 0 and each pedestrian has its own ID.
+      All polygon parts of one annotation share that ID. Images with up to 255
+      instances use 8-bit PNG masks; larger counts use 16-bit PNG (up to 65535).
+    - Converts polygon annotations; COCO RLE/crowd masks are not converted.
     - Ensures a 1:1 correspondence between images and masks.
     - Optionally adds a label to the filename.
 
@@ -76,39 +79,41 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
         # Filter only pedestrian annotations
         pedestrian_annotations = [ann for ann in annotations if ann["category_id"] == pedestrian_category_id]
 
-        if not pedestrian_annotations:
-            continue  # Skip if no pedestrians are present
+        # Keep polygon components together so disconnected parts of one person
+        # remain one instance. Unsupported RLE annotations do not get an ID.
+        instance_polygons = []
+        for ann in pedestrian_annotations:
+            segmentation = ann.get("segmentation")
+            if not isinstance(segmentation, list):
+                continue
+            polygons = [
+                seg for seg in segmentation
+                if isinstance(seg, list) and len(seg) >= 6 and len(seg) % 2 == 0
+            ]
+            if polygons:
+                instance_polygons.append(polygons)
+
+        if not instance_polygons:
+            continue
+        if len(instance_polygons) > 65535:
+            raise ValueError("A PNG instance mask supports at most 65535 pedestrians")
 
         # Define consistent filenames with the optional label
         base_filename = f"{image_count:06d}"
         filename = f"{base_filename}_{label}.png" if label else f"{base_filename}.png"
 
-        # Convert image to PNG if it's not already in that format
-        img = img.convert("RGBA")  # Ensure the image is in a format compatible with PNG
-        img.save(os.path.join(output_images_dir, filename))
-
-        # Create segmentation mask
-        mask = Image.new("L", img.size, 0)  # Initialize blank mask
+        # A distinct mask value lets ProcessDataset recover each person's box.
+        mask_mode = "L" if len(instance_polygons) <= 255 else "I;16"
+        mask = Image.new(mask_mode, img.size, 0)
         draw = ImageDraw.Draw(mask)
+        for instance_id, polygons in enumerate(instance_polygons, start=1):
+            for seg in polygons:
+                polygon = [tuple(map(int, seg[i:i + 2])) for i in range(0, len(seg), 2)]
+                draw.polygon(polygon, outline=instance_id, fill=instance_id)
 
-        has_valid_segmentation = False
-
-        for ann in pedestrian_annotations:
-            if not ann["segmentation"]:
-                continue  
-
-            for seg in ann["segmentation"]:
-                if isinstance(seg, list) and len(seg) >= 6:  
-                    polygon = [tuple(map(int, seg[i:i + 2])) for i in range(0, len(seg), 2)]
-                    draw.polygon(polygon, outline=255, fill=255)
-                    has_valid_segmentation = True
-
-        # Save only if a valid mask exists
-        if has_valid_segmentation:
-            mask.save(os.path.join(output_masks_dir, filename))
-            image_count += 1  # Increment only when a valid image-mask pair is saved
-        else:
-            os.remove(os.path.join(output_images_dir, filename))  # Remove image if mask is invalid
+        img.convert("RGBA").save(os.path.join(output_images_dir, filename))
+        mask.save(os.path.join(output_masks_dir, filename))
+        image_count += 1
 
     print(f"Dataset conversion completed: {image_count} images and masks saved.")
 
@@ -264,7 +269,17 @@ def select_and_copy_samples(input_images_dir, input_masks_dir, output_images_dir
 def move_samples(input_images_dir, input_masks_dir, output_val_dir, output_test_dir, num_samples_to_move, seed=42):
 
     """
-    Move a specified number of samples from the validation dataset to the testing dataset.
+    Move image-mask pairs into separate validation and test directory trees.
+
+    Input directories must be flat and contain exactly one image and one mask
+    per filename stem. The extensions may differ. Original filenames are kept
+    under ``output_val_dir/images``, ``output_val_dir/masks``,
+    ``output_test_dir/images`` and ``output_test_dir/masks``. A move count of
+    zero puts every pair in the validation split.
+
+    Pairing, move count and destination collisions are checked before any
+    source file is moved. Filesystem failures during the moves are not rolled
+    back automatically.
 
     - input_images_dir: Directory containing the images.
     - input_masks_dir: Directory containing the masks.
@@ -274,38 +289,77 @@ def move_samples(input_images_dir, input_masks_dir, output_val_dir, output_test_
     - seed: Random seed for reproducibility.
     """
 
-    # List image and mask files
-    images = sorted(os.listdir(input_images_dir))
-    masks = sorted(os.listdir(input_masks_dir))
+    if isinstance(num_samples_to_move, bool) or not isinstance(num_samples_to_move, int):
+        raise ValueError("num_samples_to_move must be a non-negative integer")
 
-    # Ensure they match in length
-    assert len(images) == len(masks), "Number of images and masks do not match."
+    image_dir = Path(input_images_dir).resolve()
+    mask_dir = Path(input_masks_dir).resolve()
 
-    # Shuffle the dataset
-    random.seed(seed)
-    combined = list(zip(images, masks))
-    random.shuffle(combined)
-    
-    # Ensure that there are enough samples to move
-    if num_samples_to_move > len(combined):
-        raise ValueError(f"Requested {num_samples_to_move} samples, but only {len(combined)} are available.")
+    def files_by_stem(directory, kind):
+        if not directory.is_dir():
+            raise ValueError(f"{kind} directory does not exist: {directory}")
+        files = {}
+        for path in sorted(directory.iterdir()):
+            if not path.is_file():
+                raise ValueError(f"{kind} directory must contain only files: {path}")
+            if path.stem in files:
+                raise ValueError(f"duplicate {kind} stem {path.stem!r} in {directory}")
+            files[path.stem] = path
+        return files
 
-    # Split the dataset into validation and test
-    val_samples = combined[:-num_samples_to_move]
-    test_samples = combined[-num_samples_to_move:]
+    images = files_by_stem(image_dir, "image")
+    masks = files_by_stem(mask_dir, "mask")
+    missing_masks = sorted(images.keys() - masks.keys())
+    extra_masks = sorted(masks.keys() - images.keys())
+    if missing_masks or extra_masks:
+        raise ValueError(
+            f"image/mask mismatch: missing masks: {missing_masks}; "
+            f"masks without images: {extra_masks}"
+        )
+    if not 0 <= num_samples_to_move <= len(images):
+        raise ValueError(
+            f"num_samples_to_move must be between 0 and {len(images)}, "
+            f"got {num_samples_to_move}"
+        )
 
-    # Create the output directories if they do not exist
-    os.makedirs(output_val_dir, exist_ok=True)
-    os.makedirs(output_test_dir, exist_ok=True)
+    combined = [(images[stem], masks[stem]) for stem in sorted(images)]
+    random.Random(seed).shuffle(combined)
+    split_at = len(combined) - num_samples_to_move
+    val_samples = combined[:split_at]
+    test_samples = combined[split_at:]
 
-    # Move the images and masks to their respective directories
-    for img_name, mask_name in val_samples:
-        shutil.move(os.path.join(input_images_dir, img_name), os.path.join(output_val_dir, img_name))
-        shutil.move(os.path.join(input_masks_dir, mask_name), os.path.join(output_val_dir, mask_name))
+    destinations = [
+        (Path(output_val_dir) / "images").resolve(),
+        (Path(output_val_dir) / "masks").resolve(),
+        (Path(output_test_dir) / "images").resolve(),
+        (Path(output_test_dir) / "masks").resolve(),
+    ]
+    directories = [image_dir, mask_dir, *destinations]
+    for i, directory in enumerate(directories):
+        for other in directories[:i]:
+            if directory == other or directory in other.parents or other in directory.parents:
+                raise ValueError(f"source and destination directories must not overlap: {directory}, {other}")
 
-    for img_name, mask_name in test_samples:
-        shutil.move(os.path.join(input_images_dir, img_name), os.path.join(output_test_dir, img_name))
-        shutil.move(os.path.join(input_masks_dir, mask_name), os.path.join(output_test_dir, mask_name))
+    moves = []
+    for samples, image_dest, mask_dest in [
+        (val_samples, destinations[0], destinations[1]),
+        (test_samples, destinations[2], destinations[3]),
+    ]:
+        for image_path, mask_path in samples:
+            moves.extend([
+                (image_path, image_dest / image_path.name),
+                (mask_path, mask_dest / mask_path.name),
+            ])
+
+    for _, destination in moves:
+        if os.path.lexists(destination):
+            raise ValueError(f"destination already exists: {destination}")
+
+    # Create all output directories before moving any source files.
+    for directory in destinations:
+        directory.mkdir(parents=True, exist_ok=True)
+    for source, destination in moves:
+        shutil.move(str(source), str(destination))
 
     print(f"Moved {num_samples_to_move} samples to the test dataset. {len(val_samples)} samples remain in the validation dataset.")
 

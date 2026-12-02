@@ -461,6 +461,68 @@ class Common(Logger):
         else:
             self.error(f"Unexpected model output type: {type(output)}")
 
+    def _batched_predictions(self, model, dataloader, convert=None):
+        """Predict from yielded batches, resolving compatibility on the first one."""
+        try:
+            total = len(dataloader)
+        except TypeError:
+            total = None  # Iterable datasets may not have a known size.
+
+        inference_context = torch.inference_mode
+        squeeze_audio = False
+        predictions = []
+
+        def first_forward(X):
+            nonlocal inference_context
+            try:
+                with inference_context():
+                    return model(X)
+            except RuntimeError as exc:
+                message = str(exc).lower()
+                if inference_context is not torch.inference_mode or not any(
+                    marker in message for marker in ("inference mode", "inference tensor", "inference_mode")
+                ):
+                    raise
+                self.warning("Model failed in inference mode; retrying with torch.no_grad().")
+                inference_context = torch.no_grad
+                with inference_context():
+                    return model(X)
+
+        def predict_to_cpu(output):
+            prediction = self.get_predictions(output)
+            return (convert(prediction) if convert is not None else prediction).cpu()
+
+        self.info("Making predictions...")
+        with torch.no_grad():
+            for _, data in self._progress_bar(dataloader=dataloader, total=total, stage="inference"):
+                X = self._squeeze(data[0].to(self.device))
+                can_squeeze = X.ndim == 3 and X.shape[1] == 1
+                if not predictions:
+                    try:
+                        output = first_forward(X)
+                    except (RuntimeError, ValueError) as exc:
+                        message = str(exc).lower()
+                        shape_error = any(
+                            marker in message for marker in ("shape", "dimension", "input size", "input rank")
+                        ) or ("input to conv1d" in message and "got input of size:" in message)
+                        if not can_squeeze or not shape_error:
+                            raise
+                        self.warning("Retrying prediction without the singleton waveform channel.")
+                        output = first_forward(X.squeeze(1))
+                        squeeze_audio = True
+                    with inference_context():
+                        predictions.append(predict_to_cpu(output))
+                    del output
+                else:
+                    with inference_context():
+                        if squeeze_audio and can_squeeze:
+                            X = X.squeeze(1)
+                        predictions.append(predict_to_cpu(model(X)))
+
+        if not predictions:
+            self.error("Prediction dataloader yielded no batches.")
+        return torch.cat(predictions)
+
     
     def clear_cuda_memory(self, var_names, namespace):
         """Clears listed variable names and empties CUDA cache."""

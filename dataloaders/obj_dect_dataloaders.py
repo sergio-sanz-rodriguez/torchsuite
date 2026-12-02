@@ -91,8 +91,9 @@ class ProcessDataset(Dataset):
         # Instances are encoded as different colors
         obj_ids = torch.unique(mask)
         
-        # First id is the background, so remove it
-        obj_ids = obj_ids[1:]
+        # Background is ID 0, which need not occur if objects fill the image.
+        if obj_ids.numel() and obj_ids[0].item() == 0:
+            obj_ids = obj_ids[1:]
         num_objs = len(obj_ids)
 
         # Remap objects ids to be sequencital from 1 to num_objs

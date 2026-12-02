@@ -40,7 +40,10 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
     """
     Converts the COCO dataset to match the PennFudanPed dataset format.
     - Saves only pedestrian images.
-    - Creates binary segmentation masks for pedestrians.
+    - Creates instance masks: background is 0 and each pedestrian has its own ID.
+      All polygon parts of one annotation share that ID. Images with up to 255
+      instances use 8-bit PNG masks; larger counts use 16-bit PNG (up to 65535).
+    - Converts polygon annotations; COCO RLE/crowd masks are not converted.
     - Ensures a 1:1 correspondence between images and masks.
     - Optionally adds a label to the filename.
 
@@ -76,39 +79,41 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
         # Filter only pedestrian annotations
         pedestrian_annotations = [ann for ann in annotations if ann["category_id"] == pedestrian_category_id]
 
-        if not pedestrian_annotations:
-            continue  # Skip if no pedestrians are present
+        # Keep polygon components together so disconnected parts of one person
+        # remain one instance. Unsupported RLE annotations do not get an ID.
+        instance_polygons = []
+        for ann in pedestrian_annotations:
+            segmentation = ann.get("segmentation")
+            if not isinstance(segmentation, list):
+                continue
+            polygons = [
+                seg for seg in segmentation
+                if isinstance(seg, list) and len(seg) >= 6 and len(seg) % 2 == 0
+            ]
+            if polygons:
+                instance_polygons.append(polygons)
+
+        if not instance_polygons:
+            continue
+        if len(instance_polygons) > 65535:
+            raise ValueError("A PNG instance mask supports at most 65535 pedestrians")
 
         # Define consistent filenames with the optional label
         base_filename = f"{image_count:06d}"
         filename = f"{base_filename}_{label}.png" if label else f"{base_filename}.png"
 
-        # Convert image to PNG if it's not already in that format
-        img = img.convert("RGBA")  # Ensure the image is in a format compatible with PNG
-        img.save(os.path.join(output_images_dir, filename))
-
-        # Create segmentation mask
-        mask = Image.new("L", img.size, 0)  # Initialize blank mask
+        # A distinct mask value lets ProcessDataset recover each person's box.
+        mask_mode = "L" if len(instance_polygons) <= 255 else "I;16"
+        mask = Image.new(mask_mode, img.size, 0)
         draw = ImageDraw.Draw(mask)
+        for instance_id, polygons in enumerate(instance_polygons, start=1):
+            for seg in polygons:
+                polygon = [tuple(map(int, seg[i:i + 2])) for i in range(0, len(seg), 2)]
+                draw.polygon(polygon, outline=instance_id, fill=instance_id)
 
-        has_valid_segmentation = False
-
-        for ann in pedestrian_annotations:
-            if not ann["segmentation"]:
-                continue  
-
-            for seg in ann["segmentation"]:
-                if isinstance(seg, list) and len(seg) >= 6:  
-                    polygon = [tuple(map(int, seg[i:i + 2])) for i in range(0, len(seg), 2)]
-                    draw.polygon(polygon, outline=255, fill=255)
-                    has_valid_segmentation = True
-
-        # Save only if a valid mask exists
-        if has_valid_segmentation:
-            mask.save(os.path.join(output_masks_dir, filename))
-            image_count += 1  # Increment only when a valid image-mask pair is saved
-        else:
-            os.remove(os.path.join(output_images_dir, filename))  # Remove image if mask is invalid
+        img.convert("RGBA").save(os.path.join(output_images_dir, filename))
+        mask.save(os.path.join(output_masks_dir, filename))
+        image_count += 1
 
     print(f"Dataset conversion completed: {image_count} images and masks saved.")
 

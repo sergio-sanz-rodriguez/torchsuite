@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, IterableDataset, TensorDataset
 
 from engines.classification import ClassificationEngine
 from engines.regression import RegressionEngine
@@ -33,6 +33,27 @@ class ValueModel(nn.Module):
     def forward(self, x):
         result = x * self.weight
         return (result, result) if self.dual_head else result
+
+
+class TracedDataset(TensorDataset):
+    def __init__(self, *tensors):
+        super().__init__(*tensors)
+        self.reads = []
+
+    def __getitem__(self, index):
+        self.reads.append(index)
+        return super().__getitem__(index)
+
+
+class SizedValidationStream(IterableDataset):
+    def __init__(self, samples):
+        self.samples = samples
+
+    def __len__(self):
+        return len(self.samples[0])
+
+    def __iter__(self):
+        return iter(zip(*self.samples))
 
 
 class ValidationLossAccountingTests(unittest.TestCase):
@@ -112,6 +133,70 @@ class ValidationLossAccountingTests(unittest.TestCase):
                         step.assert_not_called()
                     self.assertEqual(dict(engine.results), {"sentinel": [42]})
                     self.assertEqual(engine.scheduler.state_dict(), scheduler_state)
+
+
+    def test_only_sampler_selected_samples_are_read_and_forwarded(self):
+        indices = [4, 2, 1, 5, 3]  # Omit dataset[0]; finish with an uneven batch.
+        for cls, path in PATHS:
+            with self.subTest(engine=cls.__name__, path=path):
+                engine = self.make_engine(cls, path, [2., 6., 10.])
+                dataset = TracedDataset(*engine.dataloaders["test"].dataset.tensors)
+                engine.dataloaders["test"] = DataLoader(
+                    dataset, batch_size=2, sampler=indices
+                )
+                expected_batches = [[10., 6.], [3., 11.], [7.]]
+                student_batches, teacher_batches = [], []
+
+                def trace(batches):
+                    def record(model, args):
+                        # A model incompatible with inference_mode must be
+                        # evaluated successfully without a failed startup probe.
+                        self.assertFalse(torch.is_grad_enabled())
+                        self.assertFalse(torch.is_inference_mode_enabled())
+                        self.assertFalse(model.training)
+                        x = args[0]
+                        batches.append(x.reshape(len(x), -1)[:, 0].tolist())
+                    return record
+
+                engine.model.register_forward_pre_hook(trace(student_batches))
+                engine.model_teacher.register_forward_pre_hook(trace(teacher_batches))
+                initial_weight = engine.model.weight.detach().clone()
+                engine._test_step()
+
+                self.assertEqual(dataset.reads, indices)
+                self.assertEqual(student_batches, expected_batches)
+                self.assertEqual(
+                    teacher_batches, expected_batches if engine.use_distillation else []
+                )
+                self.assertEqual(engine.results["test_loss"], [20. / 3.])
+                self.assertEqual(engine.scheduler.best, 20. / 3.)
+                self.assertEqual(engine.scheduler.last_epoch, 1)
+                torch.testing.assert_close(engine.model.weight, initial_weight)
+                self.assertIsNone(engine.model.weight.grad)
+
+    def test_sized_iterable_validation_needs_no_random_access(self):
+        for cls, path in PATHS:
+            with self.subTest(engine=cls.__name__, path=path):
+                engine = self.make_engine(cls, path, [2., 6.])
+                stream = SizedValidationStream(engine.dataloaders["test"].dataset.tensors)
+                engine.dataloaders["test"] = DataLoader(stream, batch_size=2)
+                engine._test_step()
+                self.assertEqual(engine.results["test_loss"], [4.0])
+
+    def test_unrelated_forward_failure_is_not_retried_or_recorded(self):
+        for cls, path in PATHS:
+            with self.subTest(engine=cls.__name__, path=path):
+                engine = self.make_engine(cls, path, [2., 6.])
+                failure = RuntimeError("model failed on a real validation batch")
+
+                with patch.object(engine.model, "forward", side_effect=failure) as call:
+                    with self.assertRaises(RuntimeError) as raised:
+                        engine._test_step()
+
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual(dict(engine.results), {})
+                self.assertEqual(engine.scheduler.last_epoch, 0)
 
 
 if __name__ == "__main__":

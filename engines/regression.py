@@ -1390,23 +1390,9 @@ class RegressionEngine(Common):
             all_y_pred = []
             all_y = []
 
-            # Set inference context
-            try:
-                inference_context = torch.inference_mode()
-                with torch.inference_mode():
-                    # Load the first image and add the batch dimension
-                    data = dataloader.dataset[0]
-                    X = data[0].unsqueeze(0)
-                    # Remove dimension 1 for audio signals: [1, time]
-                    X = self._squeeze(X)
-                    y_pred = self.get_predictions(self.model(X.to(self.device)))
-                    
-            except RuntimeError:
-                inference_context = torch.no_grad()
-                #self.warning(f"torch.inference_mode() check caused an issue. Falling back to torch.no_grad().")
-
-            # Turn on inference context manager 
-            with inference_context:
+            # Evaluate real loader batches only; no_grad also supports models
+            # that cannot run under inference_mode. Do not retry failed forwards.
+            with torch.no_grad():
                 
                 # Regular inference mode
                 if not(self.use_distillation):

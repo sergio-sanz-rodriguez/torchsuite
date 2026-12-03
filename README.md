@@ -198,6 +198,17 @@ scheduler = FixedLRSchedulerWrapper(
     fixed_epoch=10)
 ```
 
+### Resuming with best-model selection
+
+Keep the training checkpoint together with its saved per-criterion model files.
+A resumed run retains each selected best score and its original artifact; a tied
+or worse epoch cannot replace it. With in-memory best models enabled, their
+weights are restored from those same files rather than copied from the last
+epoch. For older checkpoints, the engine infers the expected best epoch from the
+saved metric history. If the matching artifact is missing or incompatible, it
+stops instead of silently selecting the last model. Before resuming, keep a
+separate backup of the checkpoint and model files.
+
 ### Training a Classifier Using Distillation
 Distillation is a technique where a smaller, lightweight model (the "student") is trained to mimic the behavior of a larger, pre-trained model (the "teacher"). This approach can significantly reduce complexity and speed up inference while maintaining comparable accuracy.
 

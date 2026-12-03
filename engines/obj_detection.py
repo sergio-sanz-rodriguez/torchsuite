@@ -3,7 +3,6 @@ Contains classes for training and testing a PyTorch model for classification tas
 """
 
 import os
-import glob
 import torch
 import random
 import time
@@ -16,6 +15,9 @@ import torchvision.ops as ops
 from . import loss_functions
 from matplotlib.ticker import FuncFormatter
 from ._checkpoint import read_resume_checkpoint, restore_training_checkpoint, save_checkpoint_atomic
+from ._best_models import (
+    checkpoint_best_models, cleanup_replaced_models, initialize_best_models, update_best_models,
+)
 from .common import Common, Colors
 from tqdm.auto import tqdm 
 from PIL import Image
@@ -30,6 +32,10 @@ except ImportError:
     from torch.cuda.amp import GradScaler, autocast
 
 warnings.filterwarnings("ignore")
+
+_BEST_CRITERIA = {
+    "loss": ("total_loss", True),
+}
 
             
 # Training and prediction engine class
@@ -530,6 +536,11 @@ class ObjectDetectionEngine(Common):
             model (torch.nn.Module): The model selected for inference.
         """
         
+        if (self.keep_best_models_in_memory and model_state in _BEST_CRITERIA
+                and self.save_best_model and model_state in self.mode
+                and getattr(self, f"model_{model_state}") is None):
+            raise ValueError(f"No verified in-memory model is available for best {model_state!r}.")
+
         if not (model_state in self.valid_modes or isinstance(model_state, int)):
             self.error(f"Invalid model value: {model_state}. Must be one of {self.valid_modes} or an integer.")
 
@@ -1006,21 +1017,14 @@ class ObjectDetectionEngine(Common):
             # Catch any unexpected errors (not shape-related)
             self.error(f"Unexpected error during input shape compatibility checking: {str(e)}")
 
-        # Initialize the best model and model_epoch list based on the specified mode.
+        # Restore criterion winners from the checkpoint and their actual weights.
         if self.save_best_model:
-            if "loss" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_loss = copy.deepcopy(self.model)                            
-                    self.model_loss.to(self.device)
-                self.model_name_loss = self.model_name.replace(".", f"_loss.")            
-            if "all" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_epoch = []
-                    for k in range(epochs):
-                        self.model_epoch.append(copy.deepcopy(self.model))
-                        self.model_epoch[k].to(self.device)
-
-            self.best_test_loss = float("inf")             
+            initialize_best_models(self, _BEST_CRITERIA)
+            if "all" in self.mode and self.keep_best_models_in_memory:
+                self.model_epoch = [copy.deepcopy(self.model).to(self.device) for _ in range(epochs)]
+        else:
+            # The same engine may be reused for a different training run.
+            self.__dict__.pop("_best_records", None)
 
         # Display last checkpoint results
         if self.resume == True and self.start_epoch > 0:                        
@@ -1340,60 +1344,8 @@ class ObjectDetectionEngine(Common):
             Updates `self.model_<loss, acc, fpr, pauc, epoch>` accordingly.
         """
 
-        if isinstance(self.mode, str):
-            self.mode = [self.mode]  # Ensure self.mode is always a list
-
-        # Get actual epoch number        
-        epoch = self.results["epoch"][-1]
-
-        # If 'apply_validation' is enabled, then update models based on validation results
-        if self.apply_validation:
-            test_loss = self.results["test_total_loss"][-1] #test_results['loss']            
-        else:
-            test_loss = self.results["train_total_loss"][-1] #test_results['loss']            
-
-        # Some helper functions
-        def remove_previous_best(model_name):
-
-            """
-            Removes previously saved best model files.
-            """
-
-            file_to_remove = glob.glob(os.path.join(self.target_dir, model_name.replace(".", "_epoch*.")))
-            for f in file_to_remove:
-                os.remove(f)
-
-        def save_model(model_name):
-
-            """
-            Helper function to save the model.
-            """
-
-            #self.save(model=self.model, target_dir=self.target_dir, model_name=model_name.replace(".", f"_epoch{epoch+1}."))
-            self.save(model=self.model, target_dir=self.target_dir, model_name=model_name.replace(".", f"_epoch{epoch}."))
-        
-        if self.save_best_model:            
-            for mode in self.mode:
-                # Loss criterion
-                if mode == "loss":
-                    if test_loss is None:
-                        self.error(f"'test_loss' must be provided when mode is 'loss'.")
-                    if test_loss < self.best_test_loss:
-                        remove_previous_best(self.model_name_loss)
-                        self.best_test_loss = test_loss
-                        if self.keep_best_models_in_memory:
-                            self.model_loss.load_state_dict(self.model.state_dict())
-                        save_model(self.model_name_loss)                
-                # Last-epoch criterion
-                elif mode == "last":
-                    remove_previous_best(self.model_name)
-                    save_model(self.model_name)
-                # All epochs
-                elif mode == "all":
-                    if self.keep_best_models_in_memory:
-                        if isinstance(self.model_epoch, list) and epoch < len(self.model_epoch):
-                            self.model_epoch[epoch].load_state_dict(self.model.state_dict())
-                    save_model(self.model_name)
+        if self.save_best_model:
+            update_best_models(self, _BEST_CRITERIA)
 
         # Save results to CSV
         name, _ = self.model_name.rsplit('.', 1)
@@ -1468,6 +1420,7 @@ class ObjectDetectionEngine(Common):
                     'model_name': self.model_name,
                     'num_epochs': self.epochs,
                     'plot_curves': self.plot_curves,                
+                    'best_model_records': checkpoint_best_models(self),
                     'results': self.results,
                     'save_best_model': self.save_best_model,
                     'squeeze_dim': self.squeeze_dim,                
@@ -1475,6 +1428,7 @@ class ObjectDetectionEngine(Common):
             }
 
             save_checkpoint_atomic(checkpoint, self.checkpoint_path)
+            cleanup_replaced_models(self)
 
     def _load_checkpoint(self):
 
@@ -1513,6 +1467,7 @@ class ObjectDetectionEngine(Common):
             
             # Restore engine internal state
             engine_state = checkpoint.get('engine_state', {})           
+            self._checkpoint_bests = engine_state.get('best_model_records')
             self.target_dir = engine_state.get('target_dir', 'models')
             self.device = engine_state.get('device', self.device)
             self.accumulation_steps = engine_state.get('accumulation_steps', 1)

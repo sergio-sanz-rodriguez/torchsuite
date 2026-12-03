@@ -14,7 +14,10 @@ import re
 import inspect
 import matplotlib.pyplot as plt
 from . import loss_functions
-from ._checkpoint import read_resume_checkpoint, restore_training_checkpoint, save_checkpoint_atomic
+from ._checkpoint import (
+    checkpoint_resume_metadata, read_resume_checkpoint, restore_training_checkpoint,
+    save_checkpoint_atomic, validate_resume_payload,
+)
 from ._best_models import (
     checkpoint_best_models, cleanup_replaced_models, initialize_best_models, update_best_models,
 )
@@ -1001,7 +1004,7 @@ class ClassificationEngine(Common):
         )
 
         # Resume only from the selected checkpoint; surface the original error.
-        self.start_epoch, resume_msg = restore_training_checkpoint(self, model_name)
+        self.start_epoch, resume_msg = restore_training_checkpoint(self)
 
         # Check loss_fn        
         try:
@@ -1766,6 +1769,7 @@ class ClassificationEngine(Common):
         if self.resume:
             
             checkpoint = {
+                'resume_metadata': checkpoint_resume_metadata(self, 'classification'),
                 'model_state': self.model.state_dict(),
                 'model_tch_state': self.model_teacher.state_dict() if self.use_distillation else None,
                 'use_distillation': self.use_distillation,
@@ -1825,8 +1829,7 @@ class ClassificationEngine(Common):
         if self.resume and os.path.isfile(self.checkpoint_path):            
 
             checkpoint = read_resume_checkpoint(self.checkpoint_path, self.device, allow_losses=True)
-            if os.path.basename(checkpoint['checkpoint_path']) != os.path.basename(self.checkpoint_path):
-                return start_epoch, resume_msg, ckpt_match
+            validate_resume_payload(self, checkpoint, 'classification')
 
             # Load model weights
             self.model.load_state_dict(checkpoint['model_state'])
@@ -1854,8 +1857,6 @@ class ClassificationEngine(Common):
             # Restore engine internal state
             engine_state = checkpoint.get('engine_state', {})           
             self._checkpoint_bests = engine_state.get('best_model_records')
-            self.target_dir = engine_state.get('target_dir', 'models')
-            self.device = engine_state.get('device', self.device)
             self.accumulation_steps = engine_state.get('accumulation_steps', 1)
             self.augmentation_strategy = engine_state.get('augmentation_strategy', "always")
             self.augmentation_off_epochs = engine_state.get('augmentation_off_epochs', 5)
@@ -1867,7 +1868,6 @@ class ClassificationEngine(Common):
             self.keep_best_models_in_memory = engine_state.get('keep_best_models_in_memory', True)
             self.log_verbose = engine_state.get('log_verbose', self.log_verbose)
             self.mode = engine_state.get('mode', "last")
-            self.model_name = engine_state.get('model_name', 'model')
             self.epochs = engine_state.get('num_epochs', 30)
             self.plot_curves = engine_state.get('plot_curves', True)
             self.recall_threshold = engine_state.get('recall_threshold', 0.95)

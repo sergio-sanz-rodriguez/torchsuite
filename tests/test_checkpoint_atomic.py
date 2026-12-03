@@ -21,7 +21,7 @@ class CheckpointSaveTests(unittest.TestCase):
         # Provide the training state without starting a training loop.
         model = torch.nn.Linear(2, 1)
         state = SimpleNamespace(
-            resume=True, checkpoint_path=str(path), model=model,
+            resume=True, apply_validation=True, checkpoint_path=str(path), model=model,
             optimizer=torch.optim.SGD(model.parameters(), lr=0.1),
             scheduler=None, loss_fn=torch.nn.MSELoss(), use_distillation=False,
             target_dir=str(path.parent), device="cpu", accumulation_steps=1,

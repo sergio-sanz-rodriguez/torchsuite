@@ -250,3 +250,13 @@ Legacy custom criteria outside the supported list may not be loadable. The
 loader never falls back to unrestricted pickle. Only resume checkpoints you
 created or obtained from a trusted source; the PyTorch 2.5.1 compatibility
 test does not make that older PyTorch release a security boundary.
+
+Use the matching model, optimizer and scheduler when resuming. New checkpoints
+record training-engine, optimizer and scheduler identities, including nested
+scheduler types. The default unnamed run looks only for `ckpt_unnamed.pth.gz`
+in the selected output directory (default: `outputs`); there is no recursive
+search. Copy a legacy checkpoint and its model artifacts to the intended output
+directory before resuming on a different computer. The current device and
+output destination are retained. If restoration fails, start with a fresh engine
+instance rather than retrying on potentially partially restored state. This
+does not checkpoint random generators or the AMP scaler.

@@ -176,6 +176,35 @@ spectrogram = torchaudio.transforms.TimeMasking(
     time_mask_param=time_mask_param)(spectrogram)
  ```
 
+### Reuse deterministic validation spectrograms (optional)
+
+When repeatedly validating the same WAV files, opt in to an in-memory cache for
+the built-in spectrogram transform. Use the same options you would otherwise pass
+to your non-augmented test transform. Omit `test_transform` when enabling the cache:
+
+```python
+from dataloaders.audio_dataloaders import create_dataloaders_spectrogram
+
+train_loader, validation_loader, class_names = create_dataloaders_spectrogram(
+    train_dir, validation_dir, train_transform=train_transform,
+    num_workers=0,
+    test_spectrogram_cache_bytes=128 * 1024**2,
+    test_spectrogram_options={"fft_analysis_method": "single", "img_size": (384, 384)},
+)
+```
+
+Training and its augmentation are unchanged. Only the test loader's deterministic
+CPU transform is cached. The first epoch populates the cache, so it can be slower.
+For reuse across epochs, use `num_workers=0` or keep worker processes alive with
+PyTorch's `persistent_workers` option when constructing a loader. The limit is for
+retained tensor storage **per process**, excluding DataLoader batches and working
+memory. A 384×384 float32 RGB spectrogram uses about 1.69 MiB, and the cache evicts
+least-recently-used tensors as needed. For a sequential validation pass, size
+the cache for the whole split (or each worker's share) to avoid evicting each
+item before it is reused. Changed WAV file metadata invalidates the
+saved tensor. Rebuild the dataset to change spectrogram parameters. Nothing is
+written to disk.
+
 ### Training a Classifier
 The AdamW optimizer has been shown to improve generalization. Additionally, `CrossEntropyLoss` is the most commonly used loss function in classification tasks, where a certain level of label smoothing (e.g., 0.1) can further enhance generalization. Adding a scheduler for learning rate regulation is also a good practice to optimize parameter updates. An initial learning rate between `1e-4` and `1e-5` and a final learning rate up to `1e-7` are recommended. Optionally, the custom `FixedLRSchedulerWrapper` scheduler can be used to maintain a fixed learning rate in the final epochs, helping stabilize the model parameters.
 

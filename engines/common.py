@@ -214,6 +214,58 @@ class Common(Logger):
 
         return torch.eq(y_true, y_pred).sum().item() / len(y_true)
     
+    @staticmethod
+    def _f1_cpu_histograms(y_true, y_pred, num_classes, average):
+        """Count each CPU label once, retaining the public F1 arithmetic and reductions."""
+        truth = y_true.numpy()
+        pred = y_pred.numpy()
+        matches = truth == pred
+
+        # Ignore out-of-range IDs one side at a time: an invalid prediction still
+        # counts as a miss for its in-range target, and the converse still counts
+        # as a false positive for an in-range prediction.
+        if average == "micro":
+            truth_valid = (truth >= 0) & (truth < num_classes)
+            pred_valid = (pred >= 0) & (pred < num_classes)
+            tp = np.count_nonzero(truth_valid & matches)
+            pred_total = np.count_nonzero(pred_valid)
+            true_total = np.count_nonzero(truth_valid)
+            precision = tp / pred_total if pred_total > 0 else 0
+            recall = tp / true_total if true_total > 0 else 0
+            return 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+
+        if num_classes <= 2:
+            # At binary scale, direct counts avoid the index copies required by
+            # bincount. This also keeps long two-class evaluations fast.
+            counts = []
+            for label in range(num_classes):
+                is_true = truth == label
+                counts.append((np.count_nonzero(is_true), np.count_nonzero(pred == label),
+                               np.count_nonzero(is_true & matches)))
+            true_counts, pred_counts, tp_counts = np.asarray(counts).T
+        else:
+            truth_valid = (truth >= 0) & (truth < num_classes)
+            pred_valid = (pred >= 0) & (pred < num_classes)
+            true_counts = np.bincount(truth[truth_valid], minlength=num_classes)
+            pred_counts = np.bincount(pred[pred_valid], minlength=num_classes)
+            tp_counts = np.bincount(truth[truth_valid & matches], minlength=num_classes)
+
+        # Match the original operation order in float64, then reduce the same
+        # float32 per-class scores with PyTorch. Avoid the algebraically equivalent
+        # 2*TP/(pred+true): rounding near class-score ties can differ.
+        precision = np.divide(tp_counts, pred_counts, out=np.zeros(num_classes), where=pred_counts > 0)
+        recall = np.divide(tp_counts, true_counts, out=np.zeros(num_classes), where=true_counts > 0)
+        combined = precision + recall
+        scores = np.divide(2 * (precision * recall), combined, out=np.zeros(num_classes), where=combined > 0)
+        f1_scores = torch.tensor(scores, dtype=torch.float)
+
+        if average == "macro":
+            return f1_scores.mean().item()
+
+        class_counts = torch.tensor(true_counts, dtype=torch.float)
+        total_samples = class_counts.sum()
+        return (f1_scores * (class_counts / total_samples)).sum().item() if total_samples > 0 else 0
+
     def calculate_f1_score(self, y_true, y_pred, num_classes, average="macro"):
 
         """
@@ -235,10 +287,23 @@ class Common(Logger):
         # Convert tensors to integer labels
         y_true = y_true.int()
         y_pred = y_pred.int()
+        classes = range(num_classes)
+        # Native training/validation already collect 1D CPU labels for metrics.
+        # Leave accelerator tensors and legacy broadcasting behavior unchanged.
+        if (
+            classes.stop > 0 and average in ("macro", "weighted", "micro")
+            and type(y_true) is torch.Tensor and type(y_pred) is torch.Tensor
+            and y_true.ndim == y_pred.ndim == 1
+            and y_true.device.type == y_pred.device.type == "cpu"
+            and y_true.layout == y_pred.layout == torch.strided
+            and not y_true.is_neg() and not y_pred.is_neg()
+        ):
+            return self._f1_cpu_histograms(y_true, y_pred, classes.stop, average)
+
         f1_scores = []
 
         # Calculate metrics per class
-        for class_idx in range(num_classes):
+        for class_idx in classes:
             tp = torch.sum((y_true == class_idx) & (y_pred == class_idx)).item()
             fp = torch.sum((y_true != class_idx) & (y_pred == class_idx)).item()
             fn = torch.sum((y_true == class_idx) & (y_pred != class_idx)).item()
@@ -255,13 +320,13 @@ class Common(Logger):
         if average == "macro":
             return torch.mean(f1_scores).item()
         elif average == "weighted":
-            class_counts = torch.tensor([(y_true == i).sum().item() for i in range(num_classes)], dtype=torch.float)
+            class_counts = torch.tensor([(y_true == i).sum().item() for i in classes], dtype=torch.float)
             total_samples = class_counts.sum()
             return (f1_scores * (class_counts / total_samples)).sum().item() if total_samples > 0 else 0
         elif average == "micro":
-            total_tp = sum(torch.sum((y_true == i) & (y_pred == i)).item() for i in range(num_classes))
-            total_fp = sum(torch.sum((y_true != i) & (y_pred == i)).item() for i in range(num_classes))
-            total_fn = sum(torch.sum((y_true == i) & (y_pred != i)).item() for i in range(num_classes))
+            total_tp = sum(torch.sum((y_true == i) & (y_pred == i)).item() for i in classes)
+            total_fp = sum(torch.sum((y_true != i) & (y_pred == i)).item() for i in classes)
+            total_fn = sum(torch.sum((y_true == i) & (y_pred != i)).item() for i in classes)
 
             precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0
             recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0

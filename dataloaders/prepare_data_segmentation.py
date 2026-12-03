@@ -1,6 +1,7 @@
 # Import required libraries
 import os
 import re
+from collections import OrderedDict
 import cv2
 import numpy as np
 import pandas as pd
@@ -148,26 +149,72 @@ def load_img(img_path):
   
     return img
 
-def load_img_2p5d(img_paths):
-    """Load the anchor and its two forward neighbors as three image channels."""
+# Bound both the pixel data and the number of Python objects retained.
+_SLICE_CACHE_BYTES = 8 * 1024 * 1024
+_SLICE_CACHE_ENTRIES = 32
+
+
+def _read_normalized_slice(img_path, anchor_shape=None):
+    """Decode one grayscale PNG and apply the existing per-slice scaling."""
+    pixels = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
+    if pixels is None or pixels.ndim != 2:
+        raise ValueError(f"cannot read grayscale 2.5D slice: {img_path}")
+    if anchor_shape is not None and pixels.shape != anchor_shape:
+        raise ValueError(f"2.5D slice shape differs from its anchor: {img_path}")
+
+    ch = pixels.astype(np.float32)
+    lo, hi = ch.min(), ch.max()
+    if hi > lo:
+        ch = (ch - lo) / (hi - lo) * 255.0
+    else:
+        ch.fill(0)
+    return ch.astype(np.uint8)
+
+
+class _NormalizedSliceCache:
+    """Scan-local LRU for immutable source PNGs during dataset generation."""
+
+    def __init__(self, max_bytes=_SLICE_CACHE_BYTES, max_entries=_SLICE_CACHE_ENTRIES):
+        self._max_bytes = max_bytes
+        self._max_entries = max_entries
+        self._items = OrderedDict()
+        self._bytes = 0
+
+    def read(self, img_path, anchor_shape):
+        if img_path in self._items:
+            ch = self._items[img_path]
+            if anchor_shape is not None and ch.shape != anchor_shape:
+                raise ValueError(f"2.5D slice shape differs from its anchor: {img_path}")
+            self._items.move_to_end(img_path)
+            return ch
+
+        ch = _read_normalized_slice(img_path, anchor_shape)
+        # Oversized arrays are usable for stacking, but never retained.
+        if ch.nbytes <= self._max_bytes and self._max_entries > 0:
+            while (self._bytes + ch.nbytes > self._max_bytes
+                   or len(self._items) >= self._max_entries):
+                _, old = self._items.popitem(last=False)
+                self._bytes -= old.nbytes
+            self._items[img_path] = ch
+            self._bytes += ch.nbytes
+        return ch
+
+
+def _stack_2p5d(img_paths, read_slice):
     if len(img_paths) != 3:
         raise ValueError("2.5D stacking expects exactly three slice paths")
 
     channels = []
     for img_path in img_paths:
-        pixels = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
-        if pixels is None or pixels.ndim != 2:
-            raise ValueError(f"cannot read grayscale 2.5D slice: {img_path}")
-        if channels and pixels.shape != channels[0].shape:
-            raise ValueError(f"2.5D slice shape differs from its anchor: {img_path}")
-        ch = pixels.astype(np.float32)
-        lo, hi = ch.min(), ch.max()
-        if hi > lo:
-            ch = (ch - lo) / (hi - lo) * 255.0
-        else:
-            ch.fill(0)
-        channels.append(ch.astype(np.uint8))
+        shape = channels[0].shape if channels else None
+        channels.append(read_slice(img_path, shape))
+    # stack allocates the output; writing it cannot mutate the cached slices.
     return np.stack(channels, axis=-1)
+
+
+def load_img_2p5d(img_paths):
+    """Load the anchor and its two forward neighbors without retaining slices."""
+    return _stack_2p5d(img_paths, _read_normalized_slice)
 
 
 # Function to convert RGB image to one-hot encoded grayscale image based on color map.
@@ -252,10 +299,18 @@ def create_and_write_img_msk(file_paths, file_ids, save_img_dir, save_msk_dir, m
  
 # Function to create and write image-mask pair for each file path in given directories.
 def create_and_write_img_msk_2p5d(file_paths, file_ids, save_img_dir, save_msk_dir, main_df, mask_rgb, desc=None):
-    # iterates over each file_path and file_id pair using zip(file_paths, file_ids), while also displaying a progress bar using tqdm.
+    # Input PNGs are static during a scan. Start fresh for each scan and writer call.
+    scan = None
+    cache = None
     for file_path, file_id in tqdm(zip(file_paths, file_ids), ascii=True, total=len(file_ids), desc=desc, leave=True):
-        # loads the image corresponding to the current file_path using the load_img function.
-        image = load_img_2p5d(file_path)
+        # Keep the existing validation for malformed triplets before indexing the anchor.
+        if len(file_path) != 3:
+            raise ValueError("2.5D stacking expects exactly three slice paths")
+        scan_key = (os.path.dirname(file_path[0]), file_id.rsplit("_slice_", 1)[0])
+        if scan_key != scan:
+            scan = scan_key
+            cache = _NormalizedSliceCache()
+        image = _stack_2p5d(file_path, cache.read)
 
         # retrieves the rows from the DataFrame MAIN_DF where the "id" column matches the current file_id.
         IMG_DF = main_df[main_df["id"] == file_id]

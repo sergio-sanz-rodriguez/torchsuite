@@ -4,6 +4,8 @@ audio classification data.
 """
 
 import inspect
+import logging
+from numbers import Integral
 import os
 import random
 import torch
@@ -24,6 +26,7 @@ from dataloaders._class_labels import _holdout_label_remap
 from dataloaders._spectrogram_cache import SpectrogramCache, source_identity
 
 NUM_WORKERS = os.cpu_count()
+_LOG = logging.getLogger(__name__)
 
 
 # Function to load an audio file and convert it to a tensor
@@ -1234,6 +1237,44 @@ class CachedAudioSpectrogramDataset(Dataset):
     def __len__(self):
         return len(self._dataset)
 
+    def _advise_cache_capacity(self, *, num_workers, batch_size, persistent_workers):
+        """Log when the per-process budget cannot retain the full validation pass."""
+        samples = len(self)
+        shape = self._pipeline.img_size
+        # The built-in three-channel normalization guarantees RGB for successful
+        # results. Otherwise the channel count can depend on the input WAV.
+        if (not samples or self._pipeline.mean_std_norm is not True
+                or len(shape) != 2 or any(type(side) is not int or side <= 0 for side in shape)
+                or not isinstance(num_workers, Integral)):
+            return
+        bytes_per_sample = 3 * shape[0] * shape[1] * 4  # CPU float32 output.
+        workers = max(1, int(num_workers))
+        # Workers get whole batches, not individual samples. Even ideal
+        # assignment gives at least one worker this many samples. If the full
+        # batches divide evenly, one worker must also take the final partial
+        # batch; otherwise a less loaded worker can take it.
+        width = batch_size if batch_size is not None else 1
+        full_batches, tail = divmod(samples, width)
+        complete_rounds, extra = divmod(full_batches, workers)
+        heaviest_min = (complete_rounds + 1) * width if extra else complete_rounds * width + tail
+        minimum_bytes = heaviest_min * bytes_per_sample
+        if self._cache.max_bytes >= minimum_bytes:
+            return
+
+        process = "worker" if num_workers else "loader process"
+        restart_note = (
+            " Nonpersistent workers also start with an empty cache each epoch."
+            if num_workers and not persistent_workers else ""
+        )
+        _LOG.warning(
+            "Validation spectrogram cache is too small to retain a full split: "
+            "%s bytes configured per %s, at least %s bytes needed by one %s "
+            "(%s validation samples; %s bytes total RGB float32 tensor payload). "
+            "Partial caching is allowed, but entries may be evicted.%s",
+            f"{self._cache.max_bytes:,}", process, f"{minimum_bytes:,}", process,
+            f"{samples:,}", f"{samples * bytes_per_sample:,}", restart_note,
+        )
+
     def __getitem__(self, idx):
         # Resolve Subset indices without decoding the waveform on a cache hit.
         dataset = self._dataset
@@ -1451,6 +1492,13 @@ def create_dataloaders_spectrogram(
         persistent_workers=test_persistent_workers,
         pin_memory=True, #enables fast data transfer to CUDA-enable GPU
     )
+
+    if test_spectrogram_cache_bytes is not None:
+        test_data._advise_cache_capacity(
+            num_workers=test_dataloader.num_workers,
+            batch_size=test_dataloader.batch_size,
+            persistent_workers=test_dataloader.persistent_workers,
+        )
 
     return train_dataloader, test_dataloader, class_names
 

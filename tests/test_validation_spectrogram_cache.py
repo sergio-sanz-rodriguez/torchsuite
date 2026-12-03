@@ -7,6 +7,7 @@ import socket
 import tempfile
 import unittest
 from unittest.mock import patch
+import warnings
 import wave
 
 import numpy as np
@@ -139,6 +140,71 @@ class ValidationSpectrogramCacheTests(unittest.TestCase):
                 second, _ = train.dataset[0]
                 self.assertFalse(torch.equal(first, second))
         self.assertIs(train.dataset.transform, train_transform)
+
+    def test_capacity_advice_is_nonfatal_and_uses_selected_count_without_decode(self):
+        cache_limit = 3 * 24 * 24 * 4
+        args = (self.root / "train", self.root / "test")
+        options = dict(test_spectrogram_cache_bytes=cache_limit, test_spectrogram_options=_OPTIONS)
+        category = "dataloaders.audio_dataloaders"
+        with patch(f"{category}.load_audio") as decode, warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with self.assertLogs(category, level="WARNING") as advisory:
+                _, loader, _ = create_dataloaders_spectrogram(*args, num_workers=0, **options)
+            self.assertEqual(len(advisory.output), 1)
+            self.assertIn("6,912 bytes configured per loader process", advisory.output[0])
+            self.assertIn("13,824 bytes needed by one loader process", advisory.output[0])
+            self.assertIn("2 validation samples; 13,824 bytes total", advisory.output[0])
+            self.assertEqual(len(loader.dataset), 2)
+            for selected in (0, 1):
+                with self.subTest(selected=selected), self.assertNoLogs(category, level="WARNING"):
+                    _, loader, _ = create_dataloaders_spectrogram(
+                        *args, num_workers=0, num_test_samples=selected, **options,
+                    )
+                    self.assertEqual(len(loader.dataset), selected)
+            decode.assert_not_called()
+
+    def test_capacity_advice_accounts_for_whole_batches_and_uneven_last_batch(self):
+        for i in range(8):
+            _write_wav(self.root / "test/b" / f"additional-{i}.wav", variant=i)
+        args = (self.root / "train", self.root / "test")
+        category = "dataloaders.audio_dataloaders"
+        tensor_bytes = 3 * 24 * 24 * 4
+        for selected, optimistic in ((10, 6), (7, 4), (2, 2)):
+            with self.subTest(selected=selected):
+                # 10 -> 3+3+3+1 needs 6 in the heaviest worker even with ideal
+                # dispatch. 7 -> 3+3+1 needs 4. 2 is a single partial batch.
+                options = dict(
+                    num_test_samples=selected, num_workers=2, batch_size=3,
+                    test_spectrogram_options=_OPTIONS, test_persistent_workers=True,
+                )
+                with self.assertLogs(category, level="WARNING") as advisory:
+                    create_dataloaders_spectrogram(
+                        *args, **options, test_spectrogram_cache_bytes=tensor_bytes * optimistic - 1,
+                    )
+                self.assertEqual(len(advisory.output), 1)
+                self.assertIn(f"{tensor_bytes * optimistic:,} bytes needed by one worker", advisory.output[0])
+                self.assertIn(f"{selected} validation samples; {tensor_bytes * selected:,} bytes total",
+                              advisory.output[0])
+                self.assertNotIn("Nonpersistent", advisory.output[0])
+                with self.assertNoLogs(category, level="WARNING"):
+                    create_dataloaders_spectrogram(
+                        *args, **options, test_spectrogram_cache_bytes=tensor_bytes * optimistic,
+                    )
+
+    def test_capacity_advice_omits_unknown_tensor_shape_and_uncached_loader(self):
+        category = "dataloaders.audio_dataloaders"
+        args = (self.root / "train", self.root / "test")
+        with self.assertNoLogs(category, level="WARNING"):
+            create_dataloaders_spectrogram(*args, num_workers=0)
+            create_dataloaders_spectrogram(
+                *args, num_workers=0, test_spectrogram_cache_bytes=1,
+                test_spectrogram_options={**_OPTIONS, "mean_std_norm": False},
+            )
+        with self.assertLogs(category, level="WARNING") as advisory:
+            create_dataloaders_spectrogram(
+                *args, num_workers=2, test_spectrogram_cache_bytes=1, test_spectrogram_options=_OPTIONS,
+            )
+        self.assertIn("Nonpersistent workers also start with an empty cache each epoch", advisory.output[0])
 
     def test_validation_worker_persistence_preserves_default_and_training_settings(self):
         # Construct loaders only; the worker lifecycle is a PyTorch feature and

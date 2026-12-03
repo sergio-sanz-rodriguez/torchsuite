@@ -204,10 +204,14 @@ and working memory. With two validation workers and a 128 MiB cache limit,
 the two caches can hold up to 256 MiB in total. A 384×384 float32 RGB
 spectrogram uses about 1.69 MiB, and the cache evicts
 least-recently-used tensors as needed. For a sequential validation pass, size
-the cache for the whole split (or each worker's share) to avoid evicting each
-item before it is reused. Changed WAV file metadata invalidates the
-saved tensor. Rebuild the dataset to change spectrogram parameters. Nothing is
-written to disk.
+the cache for the whole split (or each worker's batches) to avoid evicting each
+item before it is reused. When the built-in RGB output shape is known, the
+factory logs an advisory if the cache cannot retain all selected validation
+samples, accounting for whole batches assigned to workers. The estimate covers
+only tensor storage and does not read WAV files. A smaller cache is still valid;
+the advisory does not change the budget or stop loading. Changed WAV file
+metadata invalidates the saved tensor. Rebuild the dataset to change
+spectrogram parameters. Nothing is written to disk.
 
 ### Training a Classifier
 The AdamW optimizer has been shown to improve generalization. Additionally, `CrossEntropyLoss` is the most commonly used loss function in classification tasks, where a certain level of label smoothing (e.g., 0.1) can further enhance generalization. Adding a scheduler for learning rate regulation is also a good practice to optimize parameter updates. An initial learning rate between `1e-4` and `1e-5` and a final learning rate up to `1e-7` are recommended. Optionally, the custom `FixedLRSchedulerWrapper` scheduler can be used to maintain a fixed learning rate in the final epochs, helping stabilize the model parameters.

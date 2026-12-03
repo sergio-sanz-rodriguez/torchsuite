@@ -223,3 +223,19 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 ## Contact
 For any questions, feel free to contact me via email at **sergio.sanz.rodriguez@gmail.com** or connect with me on LinkedIn: [linkedin.com/in/sergio-sanz-rodriguez/](https://www.linkedin.com/in/sergio-sanz-rodriguez/).  
 
+
+
+### Resuming a training checkpoint
+
+Use the original model and optimizer setup and call `train` with the same
+`target_dir`, `model_name` and `enable_resume=True`. A named run reads its own
+`ckpt_<model_name>.gz`, including when the output folder is outside the current
+working directory. If no such checkpoint exists, training starts from the first
+epoch; if it exists but cannot be loaded, the error shows its path and cause.
+
+On PyTorch 2.6+, TorchSuite uses restricted loading and recognizes the built-in
+losses used in its notebooks, including cross-entropy with label smoothing.
+Legacy custom criteria outside the supported list may not be loadable. The
+loader never falls back to unrestricted pickle. Only resume checkpoints you
+created or obtained from a trusted source; the PyTorch 2.5.1 compatibility
+test does not make that older PyTorch release a security boundary.

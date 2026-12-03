@@ -11,12 +11,11 @@ import pandas as pd
 import copy
 import warnings
 import re
-import gzip
 import matplotlib.pyplot as plt
 import torchvision.ops as ops
 from . import loss_functions
 from matplotlib.ticker import FuncFormatter
-from ._checkpoint import save_checkpoint_atomic
+from ._checkpoint import read_resume_checkpoint, restore_training_checkpoint, save_checkpoint_atomic
 from .common import Common, Colors
 from tqdm.auto import tqdm 
 from PIL import Image
@@ -942,52 +941,8 @@ class ObjectDetectionEngine(Common):
             f"{self.checkpoint_path_prefix}_{self.model_name}.gz"
         )
 
-        # Remove leftover temp file from previous failed save
-        tmp_path = self.checkpoint_path + ".tmp"
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-            self.info(f"Removed stale temp checkpoint file: {tmp_path}")
-
-        # Initialize epoch number    
-        self.start_epoch = 0
-
-        # Load checkpoint if resume is enabled. This overrides the arguments                      
-        if self.resume:
-
-            # Collect all matching checkpoints recursively (newest first)
-            checkpoints = sorted(
-                Path(".").rglob(f"{self.checkpoint_path_prefix}*.gz"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True
-            )
-
-            if not checkpoints or (not os.path.isfile(self.checkpoint_path) and model_name is not None):
-                #self.warning(f"'resume' enabled but {self.checkpoint_path} does not exist. Disabling 'resume' and starting training from epoch 1.")
-                #self.resume = False        
-                self.start_epoch, resume_msg = 0, ""
-            else:                
-
-                # Build candidate list: default path first, then all found checkpoints
-                candidates = [Path(self.checkpoint_path)] + checkpoints
-                
-                # Loop over all detected checkpoints
-                loaded = False
-                self.info(f"Loading checkpoint...")
-                for ckpt in candidates:
-                    try:
-                        self.checkpoint_path = str(ckpt)
-                        self.start_epoch, resume_msg, ckpt_match = self._load_checkpoint()
-                        if ckpt_match:
-                            loaded = True                            
-                            # self.info(f"Loaded {self.checkpoint_path}!.")
-                            break
-                    except Exception as e:
-                        pass
-
-                if not loaded:
-                    self.error("No checkpoint could be loaded.")
-        else:
-            self.start_epoch, resume_msg = 0, ""
+        # Resume only from the selected checkpoint; surface the original error.
+        self.start_epoch, resume_msg = restore_training_checkpoint(self, model_name)
 
         # Validate fields in the dataloaders
         self._validate_dataloaders()
@@ -1530,8 +1485,7 @@ class ObjectDetectionEngine(Common):
             int: The epoch number loaded from the checkpoint (start from this epoch when resuming).
 
         Behavior:
-            - Looks for 'checkpoint.pth.gz' first (compressed file)
-            - Falls back to 'checkpoint.pth' if needed (uncompressed)
+            - Reads the selected compressed training checkpoint.
             - Restores model, teacher model (if distillation), optimizer, scheduler,
             and engine internal state.
         """
@@ -1543,9 +1497,7 @@ class ObjectDetectionEngine(Common):
         # Check if the checkpoint file exists
         if self.resume and os.path.isfile(self.checkpoint_path):            
             
-            # Load checkpoint
-            with gzip.open(f"{self.checkpoint_path}", 'rb') as f:
-                checkpoint = torch.load(f, map_location=self.device)            
+            checkpoint = read_resume_checkpoint(self.checkpoint_path, self.device, allow_losses=False)
             if os.path.basename(checkpoint['checkpoint_path']) != os.path.basename(self.checkpoint_path):
                 return start_epoch, resume_msg, ckpt_match
             

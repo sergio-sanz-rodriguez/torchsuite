@@ -13,11 +13,10 @@ import numpy as np
 import copy
 import warnings
 import re
-import gzip
 import inspect
 import matplotlib.pyplot as plt
 import seaborn as sns
-from ._checkpoint import save_checkpoint_atomic
+from ._checkpoint import read_resume_checkpoint, restore_training_checkpoint, save_checkpoint_atomic
 from .common import Common, Colors
 from ._gradient_accumulation import GradientAccumulator
 from .loss_functions import DistillationLoss
@@ -905,52 +904,8 @@ class RegressionEngine(Common):
             f"{self.checkpoint_path_prefix}_{self.model_name}.gz"
         )
 
-        # Remove leftover temp file from previous failed save
-        tmp_path = self.checkpoint_path + ".tmp"
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-            self.info(f"Removed stale temp checkpoint file: {tmp_path}.")
-        
-        # Initialize epoch number    
-        self.start_epoch = 0
-        
-        # Load checkpoint if resume is enabled. This overrides the arguments                      
-        if self.resume:
-
-            # Collect all matching checkpoints recursively (newest first)
-            checkpoints = sorted(
-                Path(".").rglob(f"{self.checkpoint_path_prefix}*.gz"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True
-            )
-            
-            if not checkpoints or (not os.path.isfile(self.checkpoint_path) and model_name is not None):
-                #self.warning(f"'resume' enabled but {self.checkpoint_path} does not exist. Disabling 'resume' and starting training from epoch 1.")
-                #self.resume = False        
-                self.start_epoch, resume_msg = 0, ""
-            else:                
-
-                # Build candidate list: default path first, then all found checkpoints
-                candidates = [Path(self.checkpoint_path)] + checkpoints
-                
-                # Loop over all detected checkpoints
-                loaded = False
-                self.info(f"Loading checkpoint...")
-                for ckpt in candidates:
-                    try:
-                        self.checkpoint_path = str(ckpt)
-                        self.start_epoch, resume_msg, ckpt_match = self._load_checkpoint()                        
-                        if ckpt_match:
-                            loaded = True                            
-                            # self.info(f"Loaded {self.checkpoint_path}!.")
-                            break
-                    except Exception as e:
-                        pass
-
-                if not loaded:
-                    self.error("No checkpoint could be loaded.")
-        else:
-            self.start_epoch, resume_msg = 0, ""
+        # Resume only from the selected checkpoint; surface the original error.
+        self.start_epoch, resume_msg = restore_training_checkpoint(self, model_name)
 
         # Check loss_fn        
         try:
@@ -1787,8 +1742,7 @@ class RegressionEngine(Common):
             int: The epoch number loaded from the checkpoint (start from this epoch when resuming).
 
         Behavior:
-            - Looks for 'checkpoint.pth.gz' first (compressed file)
-            - Falls back to 'checkpoint.pth' if needed (uncompressed)
+            - Reads the selected compressed training checkpoint.
             - Restores model, teacher model (if distillation), optimizer, scheduler,
             and engine internal state.
         """
@@ -1800,22 +1754,14 @@ class RegressionEngine(Common):
         # Check if the checkpoint file exists
         if self.resume and os.path.isfile(self.checkpoint_path):
 
-            # Load checkpoint
-            with gzip.open(f"{self.checkpoint_path}", 'rb') as f:
-                checkpoint = torch.load(f, map_location=self.device)            
+            checkpoint = read_resume_checkpoint(
+                self.checkpoint_path, self.device, allow_losses=True, allow_regression_arrays=True
+            )
             if os.path.basename(checkpoint['checkpoint_path']) != os.path.basename(self.checkpoint_path):
                 return start_epoch, resume_msg, ckpt_match
 
-            # Load model weights
-            try:
-                self.model.load_state_dict(checkpoint['model_state'])
-            except Exception as e:
-                self.error(
-                    f"Failed to load model state from checkpoint: {str(e)}\n"
-                    f"Possible cause: The saved checkpoint may not match the current model architecture.\n"
-                    f"Tip: Ensure the actual model definition (layers, names, shapes) hasn't changed since the checkpoint was saved.\n"
-                    f"Last resort: Manually delete the corrupted or outdated checkpoint file.\n"
-                )
+            # Let incompatible state propagate with its original traceback.
+            self.model.load_state_dict(checkpoint['model_state'])
 
             # Load model_teacher weights if distillation is enabled
             self.use_distillation = checkpoint['use_distillation']

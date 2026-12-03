@@ -3,7 +3,6 @@ Contains classes for training and testing a PyTorch model for classification tas
 """
 
 import os
-import glob
 import torch
 import torchaudio
 import random
@@ -17,6 +16,9 @@ import inspect
 import matplotlib.pyplot as plt
 import seaborn as sns
 from ._checkpoint import read_resume_checkpoint, restore_training_checkpoint, save_checkpoint_atomic
+from ._best_models import (
+    checkpoint_best_models, cleanup_replaced_models, initialize_best_models, update_best_models,
+)
 from .common import Common, Colors
 from ._gradient_accumulation import GradientAccumulator
 from .loss_functions import DistillationLoss
@@ -36,6 +38,13 @@ except ImportError:
     from torch.cuda.amp import GradScaler, autocast
 
 warnings.filterwarnings("ignore")
+
+_BEST_CRITERIA = {
+    "loss": ("loss", True),
+    "r2": ("r2", False),
+    "plcc": ("plcc", False),
+    "srocc": ("srocc", False),
+}
 
             
 # Training and prediction engine class
@@ -588,6 +597,11 @@ class RegressionEngine(Common):
             model (torch.nn.Module): The model selected for inference.
         """
                 
+        if (self.keep_best_models_in_memory and model_state in _BEST_CRITERIA
+                and self.save_best_model and model_state in self.mode
+                and getattr(self, f"model_{model_state}") is None):
+            raise ValueError(f"No verified in-memory model is available for best {model_state!r}.")
+
         if not (model_state in self.valid_modes or isinstance(model_state, int)):
             self.error(f"Invalid model value: {model_state}. Must be one of {self.valid_modes} or an integer.")
 
@@ -1090,39 +1104,14 @@ class RegressionEngine(Common):
 
         #self.info("Making an in-memory copy of the model...")
 
-        # Initialize the best model and model_epoch list based on the specified mode.
+        # Restore criterion winners from the checkpoint and their actual weights.
         if self.save_best_model:
-            if "loss" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_loss = copy.deepcopy(self.model)                            
-                    self.model_loss.to(self.device)
-                self.model_name_loss = self.model_name.replace(".", f"_loss.")
-            if "r2" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_r2 = copy.deepcopy(self.model)                            
-                    self.model_r2.to(self.device)
-                self.model_name_r2 = self.model_name.replace(".", f"_r2.")
-            if "plcc" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_plcc = copy.deepcopy(self.model)
-                    self.model_plcc.to(self.device)
-                self.model_name_plcc = self.model_name.replace(".", f"_plcc.")
-            if "srocc" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_srocc = copy.deepcopy(self.model)
-                    self.model_srocc.to(self.device)
-                self.model_name_srocc = self.model_name.replace(".", f"_srocc.")
-            if "all" in self.mode:
-                if self.keep_best_models_in_memory:
-                    self.model_epoch = []
-                    for k in range(epochs):
-                        self.model_epoch.append(copy.deepcopy(self.model))
-                        self.model_epoch[k].to(self.device)
-
-            self.best_test_loss = float("inf") 
-            self.best_test_r2 = float("-inf")
-            self.best_test_plcc = float("-inf")
-            self.best_test_srocc = float("-inf")
+            initialize_best_models(self, _BEST_CRITERIA)
+            if "all" in self.mode and self.keep_best_models_in_memory:
+                self.model_epoch = [copy.deepcopy(self.model).to(self.device) for _ in range(epochs)]
+        else:
+            # The same engine may be reused for a different training run.
+            self.__dict__.pop("_best_records", None)
 
         # Display last checkpoint results
         if self.resume == True and self.start_epoch > 0:                        
@@ -1557,96 +1546,8 @@ class RegressionEngine(Common):
             Updates `self.model_<loss, r2, epoch>` accordingly.
         """
 
-        if isinstance(self.mode, str):
-            self.mode = [self.mode]  # Ensure self.mode is always a list
-
-        # Get actual epoch number        
-        epoch = self.results["epoch"][-1]
-
-        # If 'apply_validation' is enabled, then update models based on validation results
-        if self.apply_validation:
-            test_loss = self.results["test_loss"][-1]
-            test_r2 = self.results["test_r2"][-1]
-            test_plcc = self.results["test_plcc"][-1]
-            test_srocc = self.results["test_srocc"][-1]
-        else:
-            test_loss = self.results["train_loss"][-1]
-            test_r2 = self.results["train_r2"][-1]
-            test_plcc = self.results["train_plcc"][-1]
-            test_srocc = self.results["train_srocc"][-1]
-
-        # Some helper functions
-        def remove_previous_best(model_name):
-
-            """
-            Removes previously saved best model files.
-            """
-
-            file_to_remove = glob.glob(os.path.join(self.target_dir, model_name.replace(".", "_epoch*.")))
-            for f in file_to_remove:
-                os.remove(f)
-
-        def save_model(model_name):
-
-            """
-            Helper function to save the model.
-            """
-
-            #self.save(model=self.model, target_dir=self.target_dir, model_name=model_name.replace(".", f"_epoch{epoch+1}."))
-            self.save(model=self.model, target_dir=self.target_dir, model_name=model_name.replace(".", f"_epoch{epoch}."))
-        
-        if self.save_best_model:            
-            for mode in self.mode:
-                # Loss criterion
-                if mode == "loss":
-                    if test_loss is None:
-                        self.error(f"'test_loss' must be provided when mode is 'loss'.")
-                    if test_loss < self.best_test_loss:
-                        remove_previous_best(self.model_name_loss)
-                        self.best_test_loss = test_loss
-                        if self.keep_best_models_in_memory:
-                            self.model_loss.load_state_dict(self.model.state_dict())
-                        save_model(self.model_name_loss)
-                # R2 criterion
-                elif mode == "r2":
-                    if test_r2 is None:
-                        self.error(f"'test_r2' must be provided when mode is 'r2'.")
-                    if test_r2 > self.best_test_r2:
-                        remove_previous_best(self.model_name_r2)
-                        self.best_test_r2 = test_r2
-                        if self.keep_best_models_in_memory:
-                            self.model_r2.load_state_dict(self.model.state_dict())
-                        save_model(self.model_name_r2)
-                # PLCC criterion
-                elif mode == "plcc":
-                    if test_plcc is None:
-                        self.error(f"'test_plcc' must be provided when mode is 'plcc'.")
-                    if test_plcc > self.best_test_plcc:
-                        remove_previous_best(self.model_name_plcc)
-                        self.best_test_plcc = test_plcc
-                        if self.keep_best_models_in_memory:
-                            self.model_plcc.load_state_dict(self.model.state_dict())
-                        save_model(self.model_name_plcc)
-                # SROCC criterion
-                elif mode == "srocc":
-                    if test_srocc is None:
-                        self.error(f"'test_srocc' must be provided when mode is 'srocc'.")
-                    if test_srocc > self.best_test_srocc:
-                        remove_previous_best(self.model_name_srocc)
-                        self.best_test_srocc = test_srocc
-                        if self.keep_best_models_in_memory:
-                            self.model_srocc.load_state_dict(self.model.state_dict())
-                        save_model(self.model_name_srocc)
-                # Last-epoch criterion
-                elif mode == "last":
-                    remove_previous_best(self.model_name)
-                    save_model(self.model_name)
-                # All epochs
-                elif mode == "all":
-                    if self.keep_best_models_in_memory:
-                        if isinstance(self.model_epoch, list) and epoch < len(self.model_epoch):
-                            self.model_epoch[epoch].load_state_dict(self.model.state_dict())
-                    save_model(self.model_name)
+        if self.save_best_model:
+            update_best_models(self, _BEST_CRITERIA)
 
         # Save results to CSV
         name, _ = self.model_name.rsplit('.', 1)
@@ -1725,6 +1626,7 @@ class RegressionEngine(Common):
                     'model_name': self.model_name,
                     'num_epochs': self.epochs,
                     'plot_curves': self.plot_curves,                
+                    'best_model_records': checkpoint_best_models(self),
                     'results': self.results,
                     'save_best_model': self.save_best_model,
                     'squeeze_dim': self.squeeze_dim,                
@@ -1732,6 +1634,7 @@ class RegressionEngine(Common):
             }
 
             save_checkpoint_atomic(checkpoint, self.checkpoint_path)
+            cleanup_replaced_models(self)
 
     def _load_checkpoint(self):
 
@@ -1785,6 +1688,7 @@ class RegressionEngine(Common):
 
             # Restore engine internal state
             engine_state = checkpoint.get('engine_state', {})           
+            self._checkpoint_bests = engine_state.get('best_model_records')
             self.target_dir = engine_state.get('target_dir', 'models')
             self.device = engine_state.get('device', self.device)
             self.accumulation_steps = engine_state.get('accumulation_steps', 1)

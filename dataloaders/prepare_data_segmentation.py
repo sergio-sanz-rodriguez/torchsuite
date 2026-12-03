@@ -69,7 +69,7 @@ def get_folder_files_2p5d(folder_path, only_IDS, stride=1):
     """
     if stride < 0:
         raise ValueError("2.5D stride must be non-negative")
-    selected_ids = set(only_IDS)
+    selected_ids = only_IDS if type(only_IDS) is set else set(only_IDS)
     image_paths = []
     image_ids = []
 
@@ -197,15 +197,29 @@ def rgb_to_onehot_to_gray(rgb_arr, color_map=id2color):
     return arr.argmax(-1)
  
  
+def _index_annotation_rows(main_df):
+    """Group row positions once, retaining original order and duplicate rows."""
+    return main_df.groupby("id", sort=False, observed=True).indices
+
+
+def _rows_for_image(main_df, file_id, annotation_rows):
+    """Read an indexed group, or preserve the standalone writer's lookup."""
+    if annotation_rows is None:
+        return main_df[main_df["id"] == file_id]
+    positions = annotation_rows.get(file_id)
+    return main_df.iloc[:0] if positions is None else main_df.iloc[positions]
+
+
 # Function to create and write image-mask pair for each file path in given directories.
-def create_and_write_img_msk(file_paths, file_ids, save_img_dir, save_msk_dir, main_df, mask_rgb, desc=None):
+def create_and_write_img_msk(file_paths, file_ids, save_img_dir, save_msk_dir, main_df, mask_rgb, desc=None,
+                             *, _annotation_rows=None):
     # iterates over each file_path and file_id pair using zip(file_paths, file_ids), while also displaying a progress bar using tqdm.
     for file_path, file_id in tqdm(zip(file_paths, file_ids), ascii=True, total=len(file_ids), desc=desc, leave=True):
         # loads the image corresponding to the current file_path using the load_img function.
         image = load_img(file_path)
 
-        # retrieves the rows from the DataFrame MAIN_DF where the "id" column matches the current file_id.
-        IMG_DF = main_df[main_df["id"] == file_id]
+        # Only gather this image's rows; the generation run reuses the same index for all folders.
+        IMG_DF = _rows_for_image(main_df, file_id, _annotation_rows)
 
         # extracts the height and width of the image from its file path using a regular expression and stores them in img_shape_H_W
         img_shape_H_W = list(map(int, IMG_SHAPE.search(file_path).group()[1:-1].split("_")))[::-1]
@@ -251,14 +265,15 @@ def create_and_write_img_msk(file_paths, file_ids, save_img_dir, save_msk_dir, m
     return
  
 # Function to create and write image-mask pair for each file path in given directories.
-def create_and_write_img_msk_2p5d(file_paths, file_ids, save_img_dir, save_msk_dir, main_df, mask_rgb, desc=None):
+def create_and_write_img_msk_2p5d(file_paths, file_ids, save_img_dir, save_msk_dir, main_df, mask_rgb, desc=None,
+                                  *, _annotation_rows=None):
     # iterates over each file_path and file_id pair using zip(file_paths, file_ids), while also displaying a progress bar using tqdm.
     for file_path, file_id in tqdm(zip(file_paths, file_ids), ascii=True, total=len(file_ids), desc=desc, leave=True):
         # loads the image corresponding to the current file_path using the load_img function.
         image = load_img_2p5d(file_path)
 
-        # retrieves the rows from the DataFrame MAIN_DF where the "id" column matches the current file_id.
-        IMG_DF = main_df[main_df["id"] == file_id]
+        # Only gather this image's rows; the generation run reuses the same index for all folders.
+        IMG_DF = _rows_for_image(main_df, file_id, _annotation_rows)
 
         # The mask covers the anchor's decoded pixel grid, regardless of filename padding.
         img_shape_H_W = list(image.shape[:2])
@@ -344,7 +359,10 @@ def main(dimension, stride, csv, input_dir, output_dir, valid_patients, remove_n
         oDF = pd.read_csv(TRAIN_CSV).dropna(axis=0)
     else:
         oDF = pd.read_csv(TRAIN_CSV)
-    oIDS = oDF["id"].to_numpy()
+    # The filtered table stays unchanged throughout this generation run. Share
+    # row positions and constant-time anchor membership across every patient.
+    annotation_rows = _index_annotation_rows(oDF)
+    oIDS = set(annotation_rows)
     
     # Main script execution: for each folder, split the data into training and validation sets, and create/write image-mask pairs.
     if dimension != '2.5d':
@@ -353,16 +371,20 @@ def main(dimension, stride, csv, input_dir, output_dir, valid_patients, remove_n
         for folder in CASE_FOLDERS:
             files, ids = get_folder_files(folder_path=os.path.join(ORIG_IMG_DIR, folder), only_IDS=oIDS)
             if folder[4:] in valid_patients:
-                create_and_write_img_msk(files, ids, ROOT_VALID_IMG_DIR, ROOT_VALID_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb, desc=f"Valid :: {folder}")
+                create_and_write_img_msk(files, ids, ROOT_VALID_IMG_DIR, ROOT_VALID_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb,
+                                         desc=f"Valid :: {folder}", _annotation_rows=annotation_rows)
             else:
-                create_and_write_img_msk(files, ids, ROOT_TRAIN_IMG_DIR, ROOT_TRAIN_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb, desc=f"Train :: {folder}")
+                create_and_write_img_msk(files, ids, ROOT_TRAIN_IMG_DIR, ROOT_TRAIN_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb,
+                                         desc=f"Train :: {folder}", _annotation_rows=annotation_rows)
     else:
         for folder in CASE_FOLDERS:
             files, ids = get_folder_files_2p5d(folder_path=os.path.join(ORIG_IMG_DIR, folder), only_IDS=oIDS, stride=stride)
             if folder[4:] in valid_patients:
-                create_and_write_img_msk_2p5d(files, ids, ROOT_VALID_IMG_DIR, ROOT_VALID_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb, desc=f"Valid :: {folder}")
+                create_and_write_img_msk_2p5d(files, ids, ROOT_VALID_IMG_DIR, ROOT_VALID_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb,
+                                         desc=f"Valid :: {folder}", _annotation_rows=annotation_rows)
             else:
-                create_and_write_img_msk_2p5d(files, ids, ROOT_TRAIN_IMG_DIR, ROOT_TRAIN_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb, desc=f"Train :: {folder}")
+                create_and_write_img_msk_2p5d(files, ids, ROOT_TRAIN_IMG_DIR, ROOT_TRAIN_MSK_DIR, main_df=oDF, mask_rgb=mask_rgb,
+                                         desc=f"Train :: {folder}", _annotation_rows=annotation_rows)
 
 if __name__ == "__main__":
 

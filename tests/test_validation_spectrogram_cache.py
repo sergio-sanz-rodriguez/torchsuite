@@ -67,11 +67,15 @@ class ValidationSpectrogramCacheTests(unittest.TestCase):
             self.assertIs(type(first), type(expected))
             torch.testing.assert_close(first, expected, rtol=0, atol=0)
             first.zero_()
-            hit, _ = cached[0]
+            hit, hit_label = cached[0]
+            self.assertIs(type(hit), type(expected))
+            torch.testing.assert_close(hit, expected, rtol=0, atol=0)
+            self.assertEqual(hit_label, label)
             hit.zero_()
             base.labels[1] = 9  # Labels are not part of the tensor cache.
             new, target = cached[0]
             self.assertEqual(target, 9)
+            self.assertIs(type(new), type(expected))
             torch.testing.assert_close(new, expected, rtol=0, atol=0)
             self.assertEqual(decode.call_count, 2)
 
@@ -135,6 +139,32 @@ class ValidationSpectrogramCacheTests(unittest.TestCase):
                 second, _ = train.dataset[0]
                 self.assertFalse(torch.equal(first, second))
         self.assertIs(train.dataset.transform, train_transform)
+
+    def test_validation_worker_persistence_preserves_default_and_training_settings(self):
+        # Construct loaders only; the worker lifecycle is a PyTorch feature and
+        # can be checked here without starting workers or requiring an IPC backend.
+        args = (self.root / "train", self.root / "test", None, None, None, None, 2, 2, 42)
+        cache = dict(test_spectrogram_cache_bytes=100000, test_spectrogram_options=_OPTIONS)
+        for settings in ({}, cache):
+            with self.subTest(cache_enabled=bool(settings)):
+                train, validation, classes = create_dataloaders_spectrogram(*args, **settings)
+                opt_train, opt_validation, opt_classes = create_dataloaders_spectrogram(
+                    *args, test_persistent_workers=True, **settings,
+                )
+                self.assertEqual(classes, opt_classes)
+                self.assertFalse(train.persistent_workers)
+                self.assertFalse(opt_train.persistent_workers)
+                self.assertFalse(validation.persistent_workers)
+                self.assertTrue(opt_validation.persistent_workers)
+                self.assertEqual(opt_train.num_workers, 2)
+                self.assertEqual(opt_validation.num_workers, 2)
+                self.assertIs(type(opt_validation.dataset), type(validation.dataset))
+
+    def test_validation_worker_persistence_requires_positive_workers(self):
+        with self.assertRaisesRegex(ValueError, "test_persistent_workers=True requires num_workers > 0"):
+            create_dataloaders_spectrogram(
+                self.root / "train", self.root / "test", num_workers=0, test_persistent_workers=True,
+            )
 
     def test_rejects_stochastic_or_custom_transform(self):
         with self.assertRaisesRegex(ValueError, "must not use augmentation"):

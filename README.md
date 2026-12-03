@@ -195,10 +195,14 @@ train_loader, validation_loader, class_names = create_dataloaders_spectrogram(
 
 Training and its augmentation are unchanged. Only the test loader's deterministic
 CPU transform is cached. The first epoch populates the cache, so it can be slower.
-For reuse across epochs, use `num_workers=0` or keep worker processes alive with
-PyTorch's `persistent_workers` option when constructing a loader. The limit is for
-retained tensor storage **per process**, excluding DataLoader batches and working
-memory. A 384×384 float32 RGB spectrogram uses about 1.69 MiB, and the cache evicts
+For reuse across epochs, use `num_workers=0` as shown, or use a positive
+`num_workers` and set `test_persistent_workers=True` to keep **only the validation
+workers** alive across epochs. Worker persistence is off by default and this
+option does not change the training loader's worker settings. The cache limit
+is for retained tensor storage **per process**, excluding DataLoader batches
+and working memory. With two validation workers and a 128 MiB cache limit,
+the two caches can hold up to 256 MiB in total. A 384×384 float32 RGB
+spectrogram uses about 1.69 MiB, and the cache evicts
 least-recently-used tensors as needed. For a sequential validation pass, size
 the cache for the whole split (or each worker's share) to avoid evicting each
 item before it is reused. Changed WAV file metadata invalidates the

@@ -1371,6 +1371,7 @@ def create_dataloaders_spectrogram(
     *,
     test_spectrogram_cache_bytes: Optional[int] = None,
     test_spectrogram_options: Optional[dict] = None,
+    test_persistent_workers: bool = False,
 ):
 
     """ 
@@ -1393,6 +1394,9 @@ def create_dataloaders_spectrogram(
             AudioSpectrogramTransforms parameters as test_spectrogram_options instead.
         test_spectrogram_options (dict, optional): Parameters for the built-in,
             non-augmented test spectrogram pipeline. Requires the cache option.
+        test_persistent_workers (bool): Keep only the test workers alive between
+            epochs (default False; requires num_workers > 0). This preserves
+            each worker's local cache when enabled, without changing training.
 
     Returns:
         tuple: (train_dataloader, test_dataloader, class_names)
@@ -1401,6 +1405,8 @@ def create_dataloaders_spectrogram(
             - class_names (list): List of class labels present in the training dataset.
     """
 
+    if test_persistent_workers and num_workers <= 0:
+        raise ValueError("test_persistent_workers=True requires num_workers > 0")
     if test_spectrogram_cache_bytes is not None and test_transform is not None:
         raise ValueError("Use test_spectrogram_options, not test_transform, with the cache")
     if test_spectrogram_options is not None:
@@ -1442,6 +1448,7 @@ def create_dataloaders_spectrogram(
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
+        persistent_workers=test_persistent_workers,
         pin_memory=True, #enables fast data transfer to CUDA-enable GPU
     )
 

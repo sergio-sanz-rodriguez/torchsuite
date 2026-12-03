@@ -6,7 +6,6 @@ images and `masks` for the corresponding segmentation masks.
 
 # Generic libraries
 import os
-import json
 import shutil
 import random
 from pathlib import Path
@@ -35,6 +34,18 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 set_seeds(42)
 
 
+def _coco_annotations(dataset, image_id):
+    """Read annotations in CocoDetection order without decoding the image."""
+    return dataset.coco.loadAnns(dataset.coco.getAnnIds(imgIds=[image_id]))
+
+
+def _load_coco_image(dataset, image_id):
+    """Decode a selected input as RGB, matching CocoDetection's image loading."""
+    filename = dataset.coco.loadImgs(image_id)[0]["file_name"]
+    with Image.open(os.path.join(dataset.root, filename)) as image:
+        return image.convert("RGB")
+
+
 def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_dir, output_masks_dir, label=""):
     
     """
@@ -44,6 +55,7 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
       All polygon parts of one annotation share that ID. Images with up to 255
       instances use 8-bit PNG masks; larger counts use 16-bit PNG (up to 65535).
     - Converts polygon annotations; COCO RLE/crowd masks are not converted.
+    - Images without supported pedestrian polygons are not opened.
     - Ensures a 1:1 correspondence between images and masks.
     - Optionally adds a label to the filename.
 
@@ -62,19 +74,16 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
     # Load COCO dataset
     dataset = datasets.CocoDetection(root=coco_images_path, annFile=coco_annotations_path)
 
-    # Load COCO category mapping
-    with open(coco_annotations_path, 'r') as f:
-        coco_data = json.load(f)
-
-    category_mapping = {cat["id"]: cat["name"] for cat in coco_data["categories"]}
+    # CocoDetection already parsed the annotation file. Keep its file order.
+    category_mapping = {cat["id"]: cat["name"] for cat in dataset.coco.dataset["categories"]}
 
     # Find pedestrian category ID
     pedestrian_category_id = next(k for k, v in category_mapping.items() if "person" in v.lower())
 
     image_count = 0  # Counter to ensure consistent filenames
 
-    for idx in range(len(dataset)):
-        img, annotations = dataset[idx]
+    for image_id in dataset.ids:
+        annotations = _coco_annotations(dataset, image_id)
 
         # Filter only pedestrian annotations
         pedestrian_annotations = [ann for ann in annotations if ann["category_id"] == pedestrian_category_id]
@@ -97,6 +106,9 @@ def COCO_2_PennFudanPed(coco_images_path, coco_annotations_path, output_images_d
             continue
         if len(instance_polygons) > 65535:
             raise ValueError("A PNG instance mask supports at most 65535 pedestrians")
+
+        # Only decode images with at least one supported pedestrian polygon.
+        img = _load_coco_image(dataset, image_id)
 
         # Define consistent filenames with the optional label
         base_filename = f"{image_count:06d}"
@@ -123,6 +135,7 @@ def COCO_2_ImgMsk(coco_images_path, coco_annotations_path, output_images_dir, ou
     """
     Converts the COCO dataset to a folder format with images and segmentation masks.
     Allows filtering specific categories via a dictionary, or 'all' to use all categories.
+    Images without supported polygons in the selected categories are not opened.
 
     Parameters:
     - coco_images_path (str): Path to the COCO images directory.
@@ -138,20 +151,19 @@ def COCO_2_ImgMsk(coco_images_path, coco_annotations_path, output_images_dir, ou
 
     dataset = datasets.CocoDetection(root=coco_images_path, annFile=coco_annotations_path)
 
-    # Load COCO category mapping
-    with open(coco_annotations_path, 'r') as f:
-        coco_data = json.load(f)
+    # Reuse the parsed category list, preserving its original order.
+    categories = dataset.coco.dataset["categories"]
 
     # If "all" is selected, include all available categories
     if class_dictionary  == "all":
-        class_dictionary = {cat["id"]: cat["name"] for cat in coco_data["categories"]}
+        class_dictionary = {cat["id"]: cat["name"] for cat in categories}
     
     # Check if class_dictionary is actually a dictionary
     if not isinstance(class_dictionary, dict):
         raise ValueError("`class_dictionary` must be a dictionary or 'all'.")
 
     # Map the ids n class_dictionary with the original ids in the coco dataset
-    selected_category_ids = {cat["id"]: cat["name"] for cat in coco_data["categories"] if cat["name"] in class_dictionary.values()}
+    selected_category_ids = {cat["id"]: cat["name"] for cat in categories if cat["name"] in class_dictionary.values()}
     category_id_mapping = {
         coco_id: key
         for key, value in class_dictionary.items()
@@ -164,55 +176,40 @@ def COCO_2_ImgMsk(coco_images_path, coco_annotations_path, output_images_dir, ou
     # Initialize counter for filenames
     image_count = 0  
 
-    for idx in range(len(dataset)):
-        img, annotations = dataset[idx]
+    for image_id in dataset.ids:
+        annotations = _coco_annotations(dataset, image_id)
 
-        # Filter only selected categories
-        valid_annotations = [ann for ann in annotations if ann["category_id"] in category_id_mapping]
-
-        # Skip if no selected categories are present
-        if not valid_annotations:
-            continue  
+        # Preserve annotation and polygon order: later polygons paint over
+        # earlier polygons when they overlap. RLE/crowd masks are not decoded.
+        polygons = []
+        for annotation in annotations:
+            category_id = annotation["category_id"]
+            if category_id not in category_id_mapping:
+                continue
+            segmentation = annotation["segmentation"]
+            if segmentation:
+                polygons.extend(
+                    (category_id_mapping[category_id], seg)
+                    for seg in segmentation
+                    if isinstance(seg, list) and len(seg) >= 6
+                )
+        if not polygons:
+            continue
 
         base_filename = f"{image_count:06d}"
         filename = f"{base_filename}_{label}.png" if label else f"{base_filename}.png"
 
-        img = img.convert("RGBA")  
-        img.save(os.path.join(output_images_dir, filename))
-
-        # Create segmentation mask
-        mask = Image.new("L", img.size, 0)  
+        img = _load_coco_image(dataset, image_id).convert("RGBA")
+        mask = Image.new("L", img.size, 0)
         draw = ImageDraw.Draw(mask)
 
-        has_valid_segmentation = False
+        for internal_key, seg in polygons:
+            polygon = [tuple(map(int, seg[i:i + 2])) for i in range(0, len(seg), 2)]
+            draw.polygon(polygon, outline=internal_key, fill=internal_key)
 
-        for ann in valid_annotations:
-            if not ann["segmentation"]:
-                continue
-            
-            # Get old category_id from the dataset
-            category_id = ann["category_id"]
-            
-            # Check if category_id exists in the new mapping
-            if category_id not in category_id_mapping:
-                print(f"Warning: Category ID {category_id} not found in the new mapping. Skipping this annotation.")
-                continue  # Skip if category_id is not in the new mapping
- 
-            # Get the new category ID using the mapping
-            internal_key = category_id_mapping[category_id]
-
-            for seg in ann["segmentation"]:
-                if isinstance(seg, list) and len(seg) >= 6:  
-                    polygon = [tuple(map(int, seg[i:i + 2])) for i in range(0, len(seg), 2)]
-                    draw.polygon(polygon, outline=internal_key, fill=internal_key)  # Use remapped ID for mask
-
-                    has_valid_segmentation = True
-
-        if has_valid_segmentation:
-            mask.save(os.path.join(output_masks_dir, filename))
-            image_count += 1  
-        else:
-            os.remove(os.path.join(output_images_dir, filename))  
+        img.save(os.path.join(output_images_dir, filename))
+        mask.save(os.path.join(output_masks_dir, filename))
+        image_count += 1
 
     print(f"Dataset conversion completed: {image_count} images and masks saved.")
 

@@ -43,34 +43,29 @@ def load_audio(file_path, target_sample_rate=None, convert_to_mono=False):
 
 # Function to pad sequences to the same length
 def pad_collate_fn(batch):
-
-    """ 
-    This function pad sequences in a batch to the same length
-    """
+    """Pad audio sequences and return waveforms in (batch, channels, time) order."""
     X, y = zip(*batch)
 
-    # Process each sequence x from the batch
+    # Convert the input layouts to (time, channels) before padding.
     X_tensors = []
     for x in X:
-        # Case 1: 1D tensor (length,)
         if len(x.shape) == 1:
-            x = x.view(-1, 1)  # Reshape to (length, 1) for mono audio
-        
-        # Case 2: 2D tensor (length, channels) or (channels, length)
-        # We need to permute so that pad_sequence works
+            x = x.view(-1, 1)
         elif len(x.shape) == 2:
-            if x.shape[0] < x.shape[1]:  # Check if it's (channels, length)
-                x = x.T  # Transpose to (length, channels)
-        
-        X_tensors.append(torch.tensor(x))
+            if x.shape[0] < x.shape[1]:
+                x = x.T
 
-    # Use pad_sequence to pad the sequences, ensuring they are in the correct shape
+        # pad_sequence already copies into a fresh output. Preserve the earlier
+        # detached-input semantics without copying each ordinary dense tensor.
+        # Keep the original conversion for subclasses, other layouts and arrays.
+        if type(x) is torch.Tensor and x.layout == torch.strided:
+            X_tensors.append(x.detach())
+        else:
+            X_tensors.append(torch.tensor(x))
+
     X_padded = pad_sequence(X_tensors, batch_first=True, padding_value=0)
-    X_padded = X_padded.permute(0, 2, 1)  # Ensure the final shape is (batch_size, length, channels)
-    
-    y = torch.tensor(y)  # Ensure y is a tensor
-    
-    return X_padded, y
+    return X_padded.permute(0, 2, 1), torch.tensor(y)
+
 
 #class PadSequenceTransform(torch.nn.Module):
 #    def __init__(self):

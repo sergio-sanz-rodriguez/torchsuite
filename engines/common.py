@@ -388,70 +388,60 @@ class Common(Logger):
         # R² score
         return 1 - ss_res / ss_tot
     
-    def calculate_mask_similarity(self, y_true, y_pred, metric='dice', num_classes=4, from_logits=True, eps=1e-6, reduction='mean'):
-
-        """
-        Computes the Dice Coefficient for binary or multi-class segmentation.
-        """
-
-        # Check that the dimensions of y_true and y_pred are the same
+    def _mask_similarity_terms(self, y_true, y_pred, num_classes, from_logits):
+        """Return the shared per-image, per-class intersection and total mass."""
         if len(y_true) != len(y_pred):
-            self.error(f"Length of y_true and y_pred for Dice coefficient calculation must be the same.")
-        
-        # Ensure the inputs are 4D: [batch_size, channels, height, width]
+            self.error("Length of y_true and y_pred for Dice coefficient calculation must be the same.")
+
         if y_true.dim() != 4:
             y_true = y_true.unsqueeze(0)
-        
         if y_pred.dim() != 4:
             y_pred = y_pred.unsqueeze(0)
 
-        # Apply softmax for multi-class segmentation
+        # Keep softmax before argmax: finite-precision ties can change class selection.
         if from_logits:
             y_pred = torch.softmax(y_pred, dim=1) if self.num_classes > 1 else torch.sigmoid(y_pred)
 
-        # Ensure ground truth is float for stability
         y_true = y_true.float()
+        if num_classes != 1:
+            y_pred = F.one_hot(torch.argmax(y_pred, dim=1), num_classes=self.num_classes)
+            y_pred = y_pred.permute(0, 3, 1, 2).float()  # (B, C, H, W)
 
-        # Binary case (num_classes == 1)
-        if num_classes == 1:
-            
-            # Compute intersection and union
-            intersection = torch.sum(y_true * y_pred, dim=(2, 3))
-            if metric == 'dice':
-                union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred, dim=(2, 3))
-            elif metric == 'iou':
-                union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred, dim=(2, 3)) - intersection
+        intersection = torch.sum(y_true * y_pred, dim=(2, 3))
+        mass = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred, dim=(2, 3))
+        return intersection, mass
 
-        # Multi-class case (num_classes > 1)
-        else:
-            # Convert predictions to one-hot-like representation
-            y_pred_one_hot = F.one_hot(torch.argmax(y_pred, dim=1), num_classes=self.num_classes)
-            y_pred_one_hot = y_pred_one_hot.permute(0, 3, 1, 2).float()  # Shape (B, C, H, W)
-
-            # Compute intersection and union
-            intersection = torch.sum(y_true * y_pred_one_hot, dim=(2, 3))
-            if metric == 'dice':
-                union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred_one_hot, dim=(2, 3))
-            elif metric == 'iou':
-                union = torch.sum(y_true, dim=(2, 3)) + torch.sum(y_pred_one_hot, dim=(2, 3)) - intersection
-
-        # Compute metric
+    def _reduce_mask_similarity(self, intersection, mass, metric, eps, reduction):
+        """Apply the historical formula, clamping and reduction for one metric."""
         if metric == 'dice':
-            output = (2. * intersection + eps) / (union + eps)
+            output = (2. * intersection + eps) / (mass + eps)
         elif metric == 'iou':
-            output = (intersection + eps) / (union + eps)
+            output = (intersection + eps) / (mass - intersection + eps)
         if torch.any(output < 0) or torch.any(output > 1):
             self.warning(f"Mask similarity: {metric} coefficient out of range for class.")
         output = torch.clamp(output, 0.0, 1.0)
-            
-        # Reduce across classes
+
         if reduction == 'mean':
             return output.mean().item()
         elif reduction == 'sum':
             return output.sum().item()
         else:
             return output.cpu()
-    
+
+    def calculate_mask_similarity(self, y_true, y_pred, metric='dice', num_classes=4, from_logits=True, eps=1e-6, reduction='mean'):
+        """Compute the Dice coefficient or IoU for binary or multi-class segmentation."""
+        intersection, mass = self._mask_similarity_terms(y_true, y_pred, num_classes, from_logits)
+        return self._reduce_mask_similarity(intersection, mass, metric, eps, reduction)
+
+    @torch.no_grad()
+    def _mask_similarity_pair(self, y_true, y_pred, num_classes, from_logits=True, eps=1e-6, reduction='mean'):
+        """Compute Dice and IoU together without retaining a training graph."""
+        intersection, mass = self._mask_similarity_terms(y_true, y_pred, num_classes, from_logits)
+        return (
+            self._reduce_mask_similarity(intersection, mass, 'dice', eps, reduction),
+            self._reduce_mask_similarity(intersection, mass, 'iou', eps, reduction),
+        )
+
     def get_predictions(self, output):
         if isinstance(output, torch.Tensor):
             return output.contiguous()        

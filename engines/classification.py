@@ -516,7 +516,9 @@ class ClassificationEngine(Common):
     # Function that switchs training dataloaders based on selected stategy
     def _switch_dataloaders(
         self,
-        epoch
+        epoch,
+        *,
+        for_verification: bool = False,
         ):
 
         """
@@ -528,10 +530,16 @@ class ClassificationEngine(Common):
 
         Args:
             epoch (int): Current epoch number (zero-indexed).
+            for_verification (bool): Select without logging or drawing a random
+                strategy decision. Random strategy keeps its standard probe.
 
         Returns:
             torch.utils.data.DataLoader: The dataloader to use for this epoch.
         """
+
+        # A shape probe must not consume the random decision for an upcoming epoch.
+        if for_verification and (self.augmentation_strategy == "random" or epoch >= self.epochs):
+            return self.dataloaders['train']
 
         # Strategy 1: Always use augmentation
         if self.augmentation_strategy == "always":
@@ -540,7 +548,7 @@ class ClassificationEngine(Common):
         # Strategy 2: Disable augmentation for the last N epochs
         elif self.augmentation_strategy == "off_last":
             if self.augmentation_off_epochs > 0 and epoch >= (self.epochs - self.augmentation_off_epochs):
-                if epoch == (self.epochs - self.augmentation_off_epochs):
+                if not for_verification and epoch == (self.epochs - self.augmentation_off_epochs):
                     self.info(f"Epoch {epoch+1}/{self.epochs}: Using no-augmentation dataloader for stabilization.")
                 return self.dataloaders['train_aug_off']
             else:
@@ -549,7 +557,8 @@ class ClassificationEngine(Common):
         # Strategy 3: Disable augmentation for the first N epochs
         elif self.augmentation_strategy == "off_first":
             if self.augmentation_off_epochs > 0 and epoch < self.augmentation_off_epochs:
-                self.info(f"Epoch {epoch+1}/{self.epochs}: Using no-augmentation dataloader for stabilization.")
+                if not for_verification:
+                    self.info(f"Epoch {epoch+1}/{self.epochs}: Using no-augmentation dataloader for stabilization.")
                 return self.dataloaders['train_aug_off']
             else:
                 return self.dataloaders['train']
@@ -1022,9 +1031,10 @@ class ClassificationEngine(Common):
         # Validate fields in the dataloaders
         self._validate_dataloaders()
         
-        # Get batch size from dataloaders
-        if hasattr(self.dataloaders['train'], 'batch_size'):
-            batch_size = self.dataloaders['train'].batch_size
+        # Use the restored schedule and next epoch, not the notebook's arguments.
+        verification_loader = self._switch_dataloaders(self.start_epoch, for_verification=True)
+        if hasattr(verification_loader, 'batch_size'):
+            batch_size = verification_loader.batch_size
         else:
             self.warning("Parameter 'batch_size' does not exist in the dataloader. Set to 4.")
             batch_size = 4  # or set a default value
@@ -1034,7 +1044,7 @@ class ClassificationEngine(Common):
 
         self.info(f"Checking dataloaders...")   
 
-        # Set the model in train mode for checking dataloaders
+        # The shape probe must not start DataLoader workers or consume a batch.
         self.model.eval()
 
         # Initialize num_classes
@@ -1044,8 +1054,7 @@ class ClassificationEngine(Common):
         if not(self.use_distillation):
             
             # Load the first image of the dataset for verification
-            data = self.dataloaders['train'].dataset[0]
-            #data = next(iter(self.dataloaders['train']))
+            data = verification_loader.dataset[0]
 
             if isinstance(data, (tuple, list)) and len(data) == 2:    
                 X = data[0].unsqueeze(0).to(self.device) # Add batch dimension                
@@ -1114,7 +1123,7 @@ class ClassificationEngine(Common):
             self.model_teacher.eval()
 
             # Load the first image of the dataset for verification
-            data = self.dataloaders['train'].dataset[0]
+            data = verification_loader.dataset[0]
 
             if isinstance(data, (tuple, list)) and len(data) == 3:                
                 X = data[0].unsqueeze(0).to(self.device) # Add batch dimension

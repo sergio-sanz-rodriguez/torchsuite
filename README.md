@@ -113,6 +113,20 @@ The following notebooks demonstrate how to implement and train deep learning mod
 - `image_segmentation_organs.ipynb` and `image_segmentation_vehicles.ipynb`: U-Net-based segmentation notebooks for medical imaging and vehicle detection use cases.
 - `demos/deep_count`: Gradio-based human detection app using YOLO.
 
+### Notebook DataLoader workers
+
+Where a notebook passes `NUM_WORKERS` to a DataLoader, its default is
+`min(4, os.cpu_count() or 1)`. Four is a starting point, not an optimal
+setting for every machine or dataset. Tune the value using measured training
+throughput.
+
+If the loader hangs after an interruption, restart the notebook kernel,
+set `NUM_WORKERS = 0`, then rerun the setup cells that build the loaders
+before resuming. Zero loads data in the notebook process and is useful for
+troubleshooting or compatibility. Changing the variable does not update
+existing loaders: recreate them after each change. Notebook examples with
+an explicit worker count and the library's DataLoader defaults are unchanged.
+
 ## Best Practices for Deep Learning Training
 
 ### Image Data Augmentation

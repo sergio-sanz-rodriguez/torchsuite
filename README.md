@@ -115,17 +115,20 @@ The following notebooks demonstrate how to implement and train deep learning mod
 
 ### Notebook DataLoader workers
 
-Where a notebook passes `NUM_WORKERS` to a DataLoader, its default is
-`min(4, os.cpu_count() or 1)`. Four is a starting point, not an optimal
-setting for every machine or dataset. Tune the value using measured training
+The classification and distillation notebooks pass `NUM_WORKERS` to each
+TorchSuite loader factory, including retraining and evaluation sections.
+Their default is `min(4, os.cpu_count() or 1)`. The image regression notebook
+keeps its existing default of zero. Tune the setting using measured training
 throughput.
 
 If the loader hangs after an interruption, restart the notebook kernel,
 set `NUM_WORKERS = 0`, then rerun the setup cells that build the loaders
 before resuming. Zero loads data in the notebook process and is useful for
 troubleshooting or compatibility. Changing the variable does not update
-existing loaders: recreate them after each change. Notebook examples with
-an explicit worker count and the library's DataLoader defaults are unchanged.
+existing loaders: recreate them after each change. Inspect
+`train_dataloader.num_workers` or `test_dataloader.num_workers` to confirm the
+setting. Library defaults and direct loaders in the detection and segmentation
+examples are unchanged.
 
 ## Best Practices for Deep Learning Training
 

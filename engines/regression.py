@@ -22,6 +22,7 @@ from ._checkpoint import (
 from ._best_models import (
     checkpoint_best_models, cleanup_replaced_models, initialize_best_models, update_best_models,
 )
+from ._resume_diagnostics import training_progress
 from .common import Common, Colors
 from ._gradient_accumulation import GradientAccumulator
 from .loss_functions import DistillationLoss
@@ -522,11 +523,8 @@ class RegressionEngine(Common):
             color = self.color_test_plt
             desc = f"Making predictions"
         
-        # Create the progress_bar object
-        progress = tqdm(enumerate(dataloader), total=total, colour=color) #, dynamic_ncols=True
-        progress.set_description(desc)
-
-        return progress
+        # Build the progress bar, tracing resume startup only when requested.
+        return training_progress(self, tqdm, dataloader, total, color, desc, stage, epoch)
 
     # Function that switchs training dataloaders based on selected stategy
     def _switch_dataloaders(

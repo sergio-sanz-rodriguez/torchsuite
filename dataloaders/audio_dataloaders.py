@@ -3,12 +3,16 @@ Contains functionality for creating PyTorch DataLoaders for
 audio classification data.
 """
 
+import inspect
+import logging
+from numbers import Integral
 import os
 import random
 import torch
 import sys
 import torchaudio
 from torchaudio.transforms import Resample, FrequencyMasking, TimeMasking, AmplitudeToDB, PitchShift
+import torchvision
 from torchvision.transforms import v2
 from torch.utils.data import DataLoader, Subset, Dataset
 from torch.nn.utils.rnn import pad_sequence
@@ -19,8 +23,10 @@ sys.path.append(os.path.abspath("../utils"))
 from utils.common_utils import set_seeds
 
 from dataloaders._class_labels import _holdout_label_remap
+from dataloaders._spectrogram_cache import SpectrogramCache, source_identity
 
 NUM_WORKERS = os.cpu_count()
+_LOG = logging.getLogger(__name__)
 
 
 # Function to load an audio file and convert it to a tensor
@@ -1172,6 +1178,137 @@ class AudioSpectrogramTransforms(Logger, torch.nn.Module):
 
 
 
+class CachedAudioSpectrogramDataset(Dataset):
+    """Opt-in, process-local cache for built-in CPU validation spectrograms.
+
+    Wrap an AudioDataset with no transform, or a Subset of one, to retain its
+    order and labels. Construct a new wrapper to change the spectrogram options.
+    No callbacks, augmentation, pretrained state, or on-disk files are cached.
+    Each DataLoader worker has its own byte budget; reuse across epochs requires
+    persistent workers or loading in the main process.
+    """
+
+    def __init__(self, dataset, *, max_cache_bytes, **spectrogram_options):
+        base = dataset
+        while type(base) is Subset:
+            base = base.dataset
+        if type(base) is not AudioDataset or base.transform is not None:
+            raise ValueError("Wrap an AudioDataset without a transform (or a Subset of it)")
+        if spectrogram_options.pop("augmentation", False) is not False:
+            raise ValueError("Cached validation spectrograms must not use augmentation")
+        # Use the supported single-FFT mode unless the caller requests another.
+        spectrogram_options.setdefault("fft_analysis_method", "single")
+        options = inspect.signature(AudioSpectrogramTransforms).bind(augmentation=False, **spectrogram_options)
+        options.apply_defaults()
+        # Only immutable options may be captured by this built-in pipeline.
+        for value in options.arguments.values():
+            if type(value) is tuple:
+                if any(type(item) is not int for item in value):
+                    raise TypeError("Spectrogram image size must use integer dimensions")
+            elif value is not None and type(value) not in (int, float, str, bool):
+                raise TypeError("Cached spectrogram options must be immutable scalars")
+        self._dataset = dataset
+        self._base = base
+        self._cache = SpectrogramCache(max_cache_bytes)
+        self._pipeline = AudioSpectrogramTransforms(**options.arguments).eval()
+        self._provenance = (
+            1, str(torch.__version__), str(torchaudio.__version__),
+            str(torchvision.__version__), str(torch.float32), tuple(options.arguments.items()),
+        )
+
+    @property
+    def classes(self):
+        return self._base.classes
+
+    @property
+    def class_to_idx(self):
+        return self._base.class_to_idx
+
+    @property
+    def cached_bytes(self):
+        """Tensor bytes retained in this process, excluding batches and overhead."""
+        return self._cache.retained_bytes
+
+    def __len__(self):
+        return len(self._dataset)
+
+    def _advise_cache_capacity(self, *, num_workers, batch_size, persistent_workers):
+        """Log when the per-process budget cannot retain the full validation pass."""
+        samples = len(self)
+        shape = self._pipeline.img_size
+        # The built-in three-channel normalization guarantees RGB for successful
+        # results. Otherwise the channel count can depend on the input WAV.
+        if (not samples or self._pipeline.mean_std_norm is not True
+                or len(shape) != 2 or any(type(side) is not int or side <= 0 for side in shape)
+                or not isinstance(num_workers, Integral)):
+            return
+        bytes_per_sample = 3 * shape[0] * shape[1] * 4  # CPU float32 output.
+        workers = max(1, int(num_workers))
+        # Workers get whole batches, not individual samples. Even ideal
+        # assignment gives at least one worker this many samples. If the full
+        # batches divide evenly, one worker must also take the final partial
+        # batch; otherwise a less loaded worker can take it.
+        width = batch_size if batch_size is not None else 1
+        full_batches, tail = divmod(samples, width)
+        complete_rounds, extra = divmod(full_batches, workers)
+        heaviest_min = (complete_rounds + 1) * width if extra else complete_rounds * width + tail
+        minimum_bytes = heaviest_min * bytes_per_sample
+        if self._cache.max_bytes >= minimum_bytes:
+            return
+
+        process = "worker" if num_workers else "loader process"
+        restart_note = (
+            " Nonpersistent workers also start with an empty cache each epoch."
+            if num_workers and not persistent_workers else ""
+        )
+        _LOG.warning(
+            "Validation spectrogram cache is too small to retain a full split: "
+            "%s bytes configured per %s, at least %s bytes needed by one %s "
+            "(%s validation samples; %s bytes total RGB float32 tensor payload). "
+            "Partial caching is allowed, but entries may be evicted.%s",
+            f"{self._cache.max_bytes:,}", process, f"{minimum_bytes:,}", process,
+            f"{samples:,}", f"{samples * bytes_per_sample:,}", restart_note,
+        )
+
+    def __getitem__(self, idx):
+        # Resolve Subset indices without decoding the waveform on a cache hit.
+        dataset = self._dataset
+        while type(dataset) is Subset:
+            idx = dataset.indices[idx]
+            dataset = dataset.dataset
+        if dataset.transform is not None:
+            raise ValueError("The wrapped AudioDataset must have no transform")
+        path, label = dataset.files[idx], dataset.labels[idx]
+        # Do not let a cached float32 result mask autocast or nondefault device
+        # behavior. Keep the numerical mode in the key for ordinary CPU use.
+        if (torch.is_autocast_enabled("cpu") or torch.get_default_dtype() != torch.float32
+                or torch.get_default_device().type != "cpu"):
+            return self._pipeline(load_audio(path)[0]), label
+
+        try:
+            identity = source_identity(path)
+        except FileNotFoundError:
+            # Preserve the normal loader's explicit missing-file error.
+            return self._pipeline(load_audio(path)[0]), label
+        key = (
+            self._provenance, identity, torch.get_num_threads(),
+            torch.get_float32_matmul_precision(), torch.are_deterministic_algorithms_enabled(),
+            torch.backends.mkldnn.enabled, torch.is_inference_mode_enabled(),
+        )
+        result = self._cache.get(key)
+        if result is None:
+            result = self._pipeline(load_audio(path)[0])
+            # If a file changed while being decoded, don't cache those bytes.
+            try:
+                unchanged = source_identity(path) == identity
+            except FileNotFoundError:
+                unchanged = False
+            if unchanged and result.device.type == "cpu" and result.dtype == torch.float32:
+                self._cache.put(key, result)
+        return result, label
+
+
+
 def _classification_audio_splits(train_dir, test_dir, train_transform, test_transform):
     """Build audio splits whose labels both index the training class list."""
     train_data = AudioDataset(root_dir=train_dir, transform=train_transform)
@@ -1266,7 +1403,11 @@ def create_dataloaders_spectrogram(
     num_test_samples: int = None,
     batch_size: int = 32,
     num_workers: int = 4,
-    random_seed: int = 42
+    random_seed: int = 42,
+    *,
+    test_spectrogram_cache_bytes: Optional[int] = None,
+    test_spectrogram_options: Optional[dict] = None,
+    test_persistent_workers: bool = False,
 ):
 
     """ 
@@ -1284,6 +1425,14 @@ def create_dataloaders_spectrogram(
         batch_size (int): Batch size for the DataLoader. Default is 32.
         num_workers (int): Number of worker threads for data loading. Default is 4.
         random_seed (int): Seed for random operations to ensure reproducibility. Default is 42.
+        test_spectrogram_cache_bytes (int, optional): Per-process validation cache limit.
+            Off by default. When set, omit test_transform and supply its deterministic
+            AudioSpectrogramTransforms parameters as test_spectrogram_options instead.
+        test_spectrogram_options (dict, optional): Parameters for the built-in,
+            non-augmented test spectrogram pipeline. Requires the cache option.
+        test_persistent_workers (bool): Keep only the test workers alive between
+            epochs (default False; requires num_workers > 0). This preserves
+            each worker's local cache when enabled, without changing training.
 
     Returns:
         tuple: (train_dataloader, test_dataloader, class_names)
@@ -1292,6 +1441,15 @@ def create_dataloaders_spectrogram(
             - class_names (list): List of class labels present in the training dataset.
     """
 
+    if test_persistent_workers and num_workers <= 0:
+        raise ValueError("test_persistent_workers=True requires num_workers > 0")
+    if test_spectrogram_cache_bytes is not None and test_transform is not None:
+        raise ValueError("Use test_spectrogram_options, not test_transform, with the cache")
+    if test_spectrogram_options is not None:
+        if test_spectrogram_cache_bytes is None:
+            raise ValueError("test_spectrogram_options requires test_spectrogram_cache_bytes")
+        if not isinstance(test_spectrogram_options, dict):
+            raise TypeError("test_spectrogram_options must be a dict")
     random.seed(random_seed)
 
     train_data, test_data = _classification_audio_splits(train_dir, test_dir, train_transform, test_transform)
@@ -1307,6 +1465,12 @@ def create_dataloaders_spectrogram(
         test_indices = random.sample(range(len(test_data)), k=min(num_test_samples, len(test_data)))
         test_data = Subset(test_data, test_indices)
 
+    # Wrap the already remapped (and optionally subsampled) test split only.
+    if test_spectrogram_cache_bytes is not None:
+        test_data = CachedAudioSpectrogramDataset(
+            test_data, max_cache_bytes=test_spectrogram_cache_bytes, **(test_spectrogram_options or {}),
+        )
+
     # Create dataloaders
     train_dataloader = DataLoader(
         train_data,
@@ -1320,8 +1484,16 @@ def create_dataloaders_spectrogram(
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
+        persistent_workers=test_persistent_workers,
         pin_memory=True, #enables fast data transfer to CUDA-enable GPU
     )
+
+    if test_spectrogram_cache_bytes is not None:
+        test_data._advise_cache_capacity(
+            num_workers=test_dataloader.num_workers,
+            batch_size=test_dataloader.batch_size,
+            persistent_workers=test_dataloader.persistent_workers,
+        )
 
     return train_dataloader, test_dataloader, class_names
 

@@ -1108,21 +1108,9 @@ class SegmentationEngine(Common):
             valid_loss_batches = 0
             test_loss, test_dice, test_iou = 0, 0, 0            
 
-            # Set inference context
-            try:
-                inference_context = torch.inference_mode()
-                with torch.inference_mode():
-                    # Load the first image and add the batch dimension
-                    data = dataloader.dataset[0]
-                    X = data[0].unsqueeze(0)                    
-                    y_pred = self.get_predictions(self.model(X.to(self.device)))
-                    
-            except RuntimeError:
-                inference_context = torch.no_grad()
-                #self.warning(f"torch.inference_mode() check caused an issue. Falling back to torch.no_grad().")
-
-            # Turn on inference context manager 
-            with inference_context:
+            # Evaluate real loader batches only; no_grad also supports models
+            # that cannot run under inference_mode. Do not retry failed forwards.
+            with torch.no_grad():
                 
                 # Loop through DataLoader batches
                 for batch, (X, y) in self._progress_bar(

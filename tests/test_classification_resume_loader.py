@@ -70,8 +70,8 @@ class ClassificationResumeLoaderTests(unittest.TestCase):
         test = DataLoader(TaggedDataset(3.), batch_size=2)
         return engine, {"train": train, "train_aug_off": plain, "test": test}
 
-    def train(self, engine, loaders, folder, strategy, off_epochs=5):
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+    def train(self, engine, loaders, folder, strategy, off_epochs=5, stdout=None):
+        with redirect_stdout(stdout or io.StringIO()), redirect_stderr(io.StringIO()):
             return engine.train(target_dir=folder, model_name="resume.pth", dataloaders=loaders,
                                 augmentation_strategy=strategy, augmentation_off_epochs=off_epochs,
                                 epochs=8, amp=False, plot_curves=False, save_best_model=None,
@@ -120,6 +120,32 @@ class ClassificationResumeLoaderTests(unittest.TestCase):
 
     def test_off_first_resume_does_not_probe_inactive_augmented_dataset(self):
         self.verify_resume("off_first", 4, [2, 1, 1, 1], fail_inactive_probe=True)
+
+    def test_epoch_seven_trace_reports_the_restored_loader_and_real_first_batch(self):
+        with TemporaryDirectory() as folder:
+            original, loaders = self.make_run()
+            save = original._save_checkpoint
+
+            def interrupt(next_epoch):
+                save(next_epoch)
+                if next_epoch == 6:
+                    raise InterruptedAfterSave
+
+            original._save_checkpoint = interrupt
+            with self.assertRaises(InterruptedAfterSave):
+                self.train(original, loaders, folder, "off_first")
+
+            # Reuse the loader objects, but construct a new engine and deliberately
+            # pass an argument that conflicts with the checkpoint's saved strategy.
+            resumed, _ = self.make_run()
+            log = io.StringIO()
+            with patch.dict(os.environ, {"TORCHSUITE_RESUME_DIAGNOSTICS": "1"}):
+                self.train(resumed, loaders, folder, "always", stdout=log)
+            self.assertEqual(resumed.augmentation_strategy, "off_first")
+            self.assertEqual(resumed.first_batches, [(6, "train", 1.0), (7, "train", 1.0)])
+            self.assertIn("epoch=7, loader=train, batches=2, num_workers=0", log.getvalue())
+            self.assertEqual(log.getvalue().count("first batch: received on host"), 1)
+            self.assertNotIn("epoch=8, loader=", log.getvalue())
 
     def test_random_startup_does_not_consume_an_epoch_decision(self):
         engine, data = self.make_run()

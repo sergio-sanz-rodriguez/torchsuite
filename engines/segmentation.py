@@ -963,6 +963,19 @@ class SegmentationEngine(Common):
         else:
             self.info(f"Verification complete! Training beggings.")
     
+    def _batch_mask_metrics(self, target, predictions):
+        """Return Dice and IoU, preserving custom single-metric overrides."""
+        predictions = predictions.float()  # Preserve metric precision outside autocast.
+        metric = self.calculate_mask_similarity
+        if getattr(metric, '__func__', None) is Common.calculate_mask_similarity:
+            return self._mask_similarity_pair(target, predictions, self.num_classes)
+
+        # Existing subclasses can still customize either metric via the public method.
+        return (
+            metric(target, predictions, metric='dice', num_classes=self.num_classes),
+            metric(target, predictions, metric='iou', num_classes=self.num_classes),
+        )
+
     # Training step for a single epoch
     def _train_step(
         self,
@@ -1032,9 +1045,9 @@ class SegmentationEngine(Common):
 
             # Accumulate metrics
             train_loss += loss.item()
-            y_pred = y_pred.float() # Convert to float for stability
-            train_dice += self.calculate_mask_similarity(y, y_pred, metric='dice', num_classes=self.num_classes) # This returns a cpu scalar
-            train_iou +=  self.calculate_mask_similarity(y, y_pred, metric='iou', num_classes=self.num_classes) # This returns a cpu scalar
+            dice, iou = self._batch_mask_metrics(y, y_pred)
+            train_dice += dice
+            train_iou += iou
     
         valid_batches = accumulator.finish()
 
@@ -1154,9 +1167,9 @@ class SegmentationEngine(Common):
                         valid_loss_batches += 1
 
                     # Calculate and accumulate metrics: dice, iou
-                    y_pred = y_pred.float() # Convert to float for stability
-                    test_dice += self.calculate_mask_similarity(y, y_pred, metric='dice', num_classes=self.num_classes) # This returns a cpu scalar
-                    test_iou +=  self.calculate_mask_similarity(y, y_pred, metric='iou', num_classes=self.num_classes) # This returns a cpu scalar
+                    dice, iou = self._batch_mask_metrics(y, y_pred)
+                    test_dice += dice
+                    test_iou += iou
                     
             
             if not valid_loss_batches:

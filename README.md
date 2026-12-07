@@ -101,17 +101,35 @@ To run one test file, replace `test_*.py` with its filename, for example
 and ends with `OK`. These checks use small CPU examples; they do not run the
 notebooks or validate GPU training.
 
-## Code Examples  
-The following notebooks demonstrate how to implement and train deep learning models using the modules described above:
+## Code Examples
 
-- `image_classification.ipynb`: transformer-based image classification.
-- `image_distillation.ipynb`: model distillation for image tasks.
-- `audio_waveform_classification.ipynb` and `audio_spectrogram_classification.ipynb`: waveform- and spectrogram-based audio classification.
-- `image_regression.ipynb`: ConvNeXt-Large model predicting image quality of filtered images.
-- `object_detection_rcnn_custom.ipynb` and `object_detection_rcnn_standard.ipynb`: custom and standard R-CNN object detection and segmentation workflows.
-- `object_detection_yolo.ipynb`: YOLO-based object detection.
-- `image_segmentation_organs.ipynb` and `image_segmentation_vehicles.ipynb`: U-Net-based segmentation notebooks for medical imaging and vehicle detection use cases.
-- `demos/deep_count`: Gradio-based human detection app using YOLO.
+**Image classification and distillation**
+
+- [Image classification](image_classification.ipynb): Train a Vision Transformer to recognize 101 food categories in Food-101.
+- [Image distillation (Swin)](image_distillation.ipynb): Train a Swin Transformer student on Food-101 using a pretrained ViT teacher.
+- [Image distillation (DeiT)](image_distillation_DeiT.ipynb): Train a DeiT student with a distillation token using a ViT teacher on Food-101.
+
+**Audio classification**
+
+- [Waveform classification](audio_waveform_classification.ipynb): Recognize spoken commands directly from audio waveforms using M5 or Wav2Vec2.
+- [Spectrogram classification](audio_spectrogram_classification.ipynb): Convert spoken commands into spectrograms and classify them with a Vision Transformer.
+
+**Image quality regression**
+
+- [Image quality regression](image_regression.ipynb): Train ConvNeXt-Large to predict quality scores for filtered images without a reference image.
+
+**Object detection**
+
+- [Standard Faster R-CNN](object_detection_rcnn_standard.ipynb): Detect pedestrians in Penn-Fudan images using Faster R-CNN with a pretrained ResNet-50 backbone.
+- [Custom Faster R-CNN](object_detection_rcnn_custom.ipynb): Detect pedestrians on the same dataset while customizing the backbone, anchors, and RoI pooling.
+- [YOLO object detection](object_detection_yolo.ipynb): Train a YOLO people detector and monitor experiments with 3LC.
+
+**Semantic segmentation**
+
+- [Organ segmentation](image_segmentation_organs.ipynb): Prepare 2D or 2.5D slices from the UW–Madison GI Tract dataset and train a U-Net to segment digestive organs.
+- [Vehicle segmentation](image_segmentation_vehicles.ipynb): Prepare COCO masks and train a U-Net to segment cars, buses, and trucks.
+
+**Related demo:** [DeepCount](demos/deep_count) is a Gradio app that uses YOLO to detect people in images.
 
 ### Notebook DataLoader workers
 

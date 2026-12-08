@@ -148,6 +148,33 @@ existing loaders: recreate them after each change. Inspect
 setting. Library defaults and direct loaders in the detection and segmentation
 examples are unchanged.
 
+### Segmentation inference memory
+
+`SegmentationEngine.predict(loader)` returns a CPU tensor with one row per loader
+batch. Its defaults are unchanged: float32 one-hot masks, int64 class indices
+with `output_type="argmax"`, and the usual softmax dtype with
+`output_type="softmax"`. Short batches are zero-padded. The complete result must
+still fit in RAM. For smaller masks:
+
+```python
+# Use one byte per element instead of four for binary one-hot masks.
+masks = engine.predict(loader, num_classes=4, output_dtype=torch.bool)
+# Use one integer per pixel rather than one value per class per pixel.
+labels = engine.predict(loader, output_type="argmax", output_dtype=torch.uint8)
+```
+
+For large datasets, process or save each unpadded batch before moving to the
+next. Use `closing` if you might stop early or if the loop body can raise:
+
+```python
+from contextlib import closing
+
+with closing(engine.predict_iter(loader, num_classes=4, output_dtype=torch.bool)) as batches:
+    for masks in batches:
+        # Consume this batch here. Do not retain all batches in a list.
+        print(masks.shape)
+```
+
 ## Best Practices for Deep Learning Training
 
 ### Image Data Augmentation

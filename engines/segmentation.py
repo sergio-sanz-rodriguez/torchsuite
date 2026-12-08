@@ -31,7 +31,13 @@ from pathlib import Path
 from typing import List, Union
 from IPython.display import clear_output, display, HTML
 from timeit import default_timer as timer
-from contextlib import nullcontext
+from collections import deque
+from contextlib import closing, nullcontext
+from collections.abc import Iterator
+from torch.utils.data import (
+    BatchSampler, DataLoader, DistributedSampler, IterableDataset, RandomSampler,
+    SequentialSampler, SubsetRandomSampler, WeightedRandomSampler,
+)
 try:
     from torch.amp import GradScaler, autocast
 except ImportError:
@@ -1616,90 +1622,205 @@ class SegmentationEngine(Common):
 
         return df_results
 
+    @staticmethod
+    def _prediction_batch_count(dataloader):
+        """Use an exact batch count only for known map-style batching policies."""
+        if (
+            type(dataloader) is DataLoader
+            and not isinstance(dataloader.dataset, IterableDataset)
+            and type(dataloader.batch_sampler) is BatchSampler
+            and type(dataloader.batch_sampler.sampler) in (
+                SequentialSampler, RandomSampler, SubsetRandomSampler,
+                WeightedRandomSampler, DistributedSampler,
+            )
+        ):
+            return len(dataloader)
+        return None
+
     def predict(
         self,
-        dataloader: torch.utils.data.DataLoader,
+        dataloader: DataLoader,
         num_classes: int=2,
         model_state: str="last",
         output_type: str="onehot",
+        *,
+        output_dtype: torch.dtype | None=None,
         ) -> torch.Tensor:
 
         """
-        Predicts segmentation masks while preserving the dataloader's batches.
+        Return all predictions as a CPU tensor, preserving DataLoader batch order.
 
-        Args:
-            dataloader (torch.utils.data.DataLoader): The dataset to predict on.
-            num_classes (int): Number of channels in the one-hot output.
-            model_state: Model to use: "loss", "dice", "iou", "last" (default),
-                "all", or an integer epoch.
-            output_type (str): "softmax" probabilities, "argmax" class indices,
-                or "onehot" binary masks (default).
+        With standard batching, allocate the output once and copy each batch
+        directly into it. If the total is unknown, collect batches before sizing
+        the output. Use predict_iter() to avoid keeping all results in memory.
 
-        Returns:
-            torch.Tensor: CPU tensor with shape (num_batches, batch_size, C, H, W)
-                for "softmax" and "onehot", or (num_batches, batch_size, H, W)
-                for "argmax". One-hot masks are float32 and class indices are
-                int64. A partial final batch is padded with zeros along its
-                batch dimension, preserving the existing one-hot output contract.
+        The result is shaped (num_batches, batch_size, C, H, W) for "softmax"
+        and "onehot", or (num_batches, batch_size, H, W) for "argmax".
+        Short batches are zero-padded to the loader's declared batch size (or the
+        largest observed batch if a custom batch sampler has no declared size).
+        Empty loaders raise ValueError. See predict_iter() for output_dtype.
         """
+        batch_size = getattr(dataloader, "batch_size", None)
+        if batch_size is None:
+            batch_size = getattr(getattr(dataloader, "batch_sampler", None), "batch_size", None)
+        batch_size = batch_size or 0
+        expected_batches = self._prediction_batch_count(dataloader)
+        pending = deque()
+        output = None
+        count = 0
+        max_batch_size = batch_size
+        with closing(self.predict_iter(
+            dataloader, num_classes, model_state, output_type, output_dtype=output_dtype
+        )) as predictions:
+            for batch in predictions:
+                if count == 0:
+                    item_shape = batch.shape[1:]
+                    result_dtype = batch.dtype
+                    if expected_batches and batch_size and batch.shape[0] <= batch_size:
+                        output = torch.empty(
+                            (expected_batches, batch_size, *item_shape),
+                            dtype=result_dtype, device="cpu",
+                        )
+                elif batch.shape[1:] != item_shape:
+                    self.error("Prediction shape changed across batches; use predict_iter() instead.")
+                max_batch_size = max(max_batch_size, batch.shape[0])
+                result_dtype = torch.promote_types(result_dtype, batch.dtype)
 
-        self.info(f"Checking arguments...")
+                if (
+                    output is not None and count < expected_batches
+                    and batch.shape[0] <= batch_size and batch.dtype == output.dtype
+                ):
+                    output[count, :batch.shape[0]].copy_(batch)
+                    output[count, batch.shape[0]:].zero_()
+                else:
+                    if output is not None:
+                        # Keep completed rows if a loader departed from its advertised
+                        # shape/count. Do not iterate the sampler or model a second time.
+                        pending.append(output[:count])
+                        output = None
+                    pending.append(batch.unsqueeze(0))
+                count += 1
+                del batch
 
-        # Select model to use
-        model = self._load_inference_model(model_state)          
+        if count == 0:
+            self.error("Prediction dataloader yielded no batches.")
+        if output is not None:
+            return output[:count]
 
-        # Check output_type
-        valid_output_types = {"softmax", "argmax", "onehot"}
-        if output_type not in valid_output_types:
-            self.error(f"Invalid output_type value: {output_type}. Must be one of {valid_output_types}.")
-        
-        # Initialize output list and prepare the model to work in inference mode
-        y_preds = []
+        output = torch.empty(
+            (count, max_batch_size, *item_shape), dtype=result_dtype, device="cpu"
+        )
+        offset = 0
+        # Release each collected block immediately after copying it.
+        while pending:
+            block = pending.popleft()
+            target = output[offset:offset + block.shape[0]]
+            target[:, :block.shape[1]].copy_(block)
+            target[:, block.shape[1]:].zero_()
+            offset += block.shape[0]
+            del block
+        return output
+
+    def predict_iter(
+        self,
+        dataloader: DataLoader,
+        num_classes: int=2,
+        model_state: str="last",
+        output_type: str="onehot",
+        *,
+        output_dtype: torch.dtype | None=None,
+        ) -> Iterator[torch.Tensor]:
+
+        """
+        Yield one unpadded CPU prediction tensor per DataLoader batch.
+
+        "onehot" defaults to float32 and also accepts bool or uint8. "argmax"
+        defaults to int64 and accepts uint8, int8, int16, or int32 if the
+        class indices fit. "softmax" preserves its computed dtype by default;
+        an explicit floating dtype casts the result after computing softmax.
+        num_classes sets the one-hot channel count (-1 infers it per batch).
+        model_state selects "loss", "dice", "iou", "last", "all", or an epoch.
+
+        Inference mode is not active in caller code between batches. Batches
+        are read-only inference results; clone a batch if it must be modified.
+        An empty loader yields nothing. Exhaust the iterator or use
+        contextlib.closing(engine.predict_iter(loader)) when stopping early.
+        Close releases the progress bar and iterator; a persistent DataLoader
+        still owns its workers as configured.
+        """
+        supported_dtypes = {
+            "onehot": (torch.float32, torch.bool, torch.uint8),
+            "argmax": (torch.int64, torch.uint8, torch.int8, torch.int16, torch.int32),
+            "softmax": (torch.float32, torch.float64, torch.float16, torch.bfloat16),
+        }
+        if output_type not in supported_dtypes:
+            self.error(f"Invalid output_type value: {output_type}. Must be one of {set(supported_dtypes)}.")
+        if output_dtype is not None and output_dtype not in supported_dtypes[output_type]:
+            self.error(f"Invalid output_dtype {output_dtype} for {output_type}. "
+                       f"Choose from {supported_dtypes[output_type]}.")
+        if output_type == "onehot" and num_classes < 1 and num_classes != -1:
+            self.error("num_classes must be positive or -1 for one-hot predictions.")
+
+        self.info("Checking arguments...")
+        model = self._load_inference_model(model_state)
         model.eval()
         model.to(self.device)
-
-        # Set batch size
-        batch_size = dataloader.batch_size
         self.num_classes = num_classes
-
         self.info("Making predictions...")
+
+        try:
+            total = len(dataloader)
+        except (TypeError, NotImplementedError):
+            total = None
+        batches = iter(dataloader)
+        progress = None
         inference_context = torch.inference_mode
-        for _, data in self._progress_bar(
-            dataloader=dataloader, total=len(dataloader), stage='inference'
-        ):
-            X = data[0].to(self.device)
-            # Use the first real batch for compatibility checks, rather than a
-            # separate dataset[0] forward that may not belong to this sampler.
+        first = True
+        try:
+            progress = self._progress_bar(dataloader=batches, total=total, stage="inference")
+            for _, data in progress:
+                X = data[0].to(self.device)
+                # Use the first real batch rather than a separate dataset[0] forward.
+                try:
+                    with inference_context():
+                        logits = self.get_predictions(model(X))
+                except RuntimeError:
+                    if not first or inference_context is not torch.inference_mode:
+                        raise
+                    self.warning("First prediction failed; retrying with torch.no_grad().")
+                    inference_context = torch.no_grad
+                    with inference_context():
+                        logits = self.get_predictions(model(X))
+                first = False
+
+                with inference_context():
+                    if output_type == "softmax":
+                        batch = torch.softmax(logits, dim=1)
+                        if output_dtype is not None:
+                            batch = batch.to(dtype=output_dtype)
+                    else:
+                        labels = torch.argmax(logits, dim=1)
+                        if output_type == "argmax":
+                            dtype = output_dtype if output_dtype is not None else torch.int64
+                            if logits.shape[1] - 1 > torch.iinfo(dtype).max:
+                                self.error(f"{dtype} cannot represent {logits.shape[1]} classes.")
+                            batch = labels.to(dtype=dtype)
+                        else:
+                            dtype = output_dtype if output_dtype is not None else torch.float32
+                            channels = num_classes if num_classes != -1 else int(labels.max()) + 1
+                            # Scatter directly into the requested channels-first
+                            # dtype rather than materializing an int64 one-hot mask.
+                            batch = labels.new_zeros((labels.shape[0], channels, *labels.shape[1:]), dtype=dtype)
+                            batch.scatter_(1, labels.unsqueeze(1), 1)
+                        del labels
+                    batch = batch.cpu()
+                del X, logits, data
+                yield batch
+                del batch
+        finally:
             try:
-                with inference_context():
-                    logits = self.get_predictions(model(X))
-            except RuntimeError:
-                # Preserve the existing startup fallback for models that are
-                # incompatible with inference_mode, without guessing their
-                # backend-specific exception wording.
-                if y_preds or inference_context is not torch.inference_mode:
-                    raise
-                self.warning("First prediction failed; retrying with torch.no_grad().")
-                inference_context = torch.no_grad
-                with inference_context():
-                    logits = self.get_predictions(model(X))
-
-            with inference_context():
-                if output_type == "softmax":
-                    y_pred = torch.softmax(logits, dim=1)
-                elif output_type == "argmax":
-                    y_pred = torch.argmax(logits, dim=1)
-                else:
-                    y_pred = F.one_hot(
-                        torch.argmax(logits, dim=1), num_classes=num_classes
-                    ).permute(0, 3, 1, 2).float()
-
-                if y_pred.shape[0] < batch_size:
-                    pad_size = batch_size - y_pred.shape[0]
-                    padding = y_pred.new_zeros((pad_size,) + y_pred.shape[1:])
-                    y_pred = torch.cat((y_pred, padding), dim=0)
-                y_preds.append(y_pred.unsqueeze(0).cpu())
-
-        if not y_preds:
-            self.error("Prediction dataloader yielded no batches.")
-        return torch.cat(y_preds, dim=0)
+                if callable(close_progress := getattr(progress, "close", None)):
+                    close_progress()
+            finally:
+                if callable(close_batches := getattr(batches, "close", None)):
+                    close_batches()
